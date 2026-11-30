@@ -50,8 +50,12 @@ func (s ActionSubmission) Validate() error {
 	if len(s.Arguments) == 0 || len(s.Arguments) > maxArgumentsBytes {
 		return errors.New("invalid submission arguments size")
 	}
-	if _, err := canonicalJSONObject(s.Arguments); err != nil {
+	canonical, err := canonicalJSONObject(s.Arguments)
+	if err != nil {
 		return fmt.Errorf("invalid submission arguments: %w", err)
+	}
+	if s.Capability.ID == metadataCaptureID {
+		return validateMetadataCapture(s.Capability.Version, s.ResourceRef, canonical)
 	}
 	return nil
 }
