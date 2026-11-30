@@ -91,6 +91,9 @@ func (a ActionRequest) Validate() error {
 			return err
 		}
 	}
+	if a.Capability.ID == metadataCaptureID {
+		return validateMetadataCapture(a.Capability.Version, a.ResourceRef, canonical)
+	}
 	return nil
 }
 
