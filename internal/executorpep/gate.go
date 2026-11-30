@@ -92,12 +92,22 @@ func validExecutorSPIFFE(value string) bool {
 }
 
 func NewGate(binding Binding, ledger Ledger, live LiveAuthority) (*Gate, error) {
-	if missingAuthority(ledger) || missingAuthority(live) ||
-		!validExecutorSPIFFE(binding.ExecutorSPIFFEID) ||
+	if missingAuthority(ledger) || missingAuthority(live) {
+		return nil, ErrUnavailable
+	}
+	pinned, err := pinBinding(binding)
+	if err != nil {
+		return nil, err
+	}
+	return &Gate{binding: pinned, ledger: ledger, live: live}, nil
+}
+
+func pinBinding(binding Binding) (Binding, error) {
+	if !validExecutorSPIFFE(binding.ExecutorSPIFFEID) ||
 		!identityRE.MatchString(binding.TenantID) ||
 		!identityRE.MatchString(binding.Audience) ||
 		binding.ClientRoot == nil || len(binding.ClientRoot.Raw) == 0 {
-		return nil, ErrUnavailable
+		return Binding{}, ErrUnavailable
 	}
 	// Parse the operator-provided DER into private immutable state so
 	// mutating a caller-owned x509 object cannot alter the trust anchor.
@@ -105,10 +115,10 @@ func NewGate(binding Binding, ledger Ledger, live LiveAuthority) (*Gate, error) 
 	root, err := x509.ParseCertificate(rootDER)
 	if err != nil || !root.IsCA || !root.BasicConstraintsValid ||
 		root.KeyUsage&x509.KeyUsageCertSign == 0 {
-		return nil, ErrUnavailable
+		return Binding{}, ErrUnavailable
 	}
 	binding.ClientRoot = root
-	return &Gate{binding: binding, ledger: ledger, live: live}, nil
+	return binding, nil
 }
 
 // An executor SVID must have exactly one explicit ClientAuth EKU. An absent,
@@ -122,7 +132,7 @@ func explicitClientAuthEKU(cert *x509.Certificate) bool {
 // verifiedExecutor requires a transport-verified TLS 1.3 peer certificate,
 // a single exact SPIFFE URI SAN, and a chain to the operator-pinned root.
 // A real network adapter MUST use tls.RequireAndVerifyClientCert.
-func (g *Gate) verifiedExecutor(peer *tls.ConnectionState) bool {
+func verifiedExecutor(binding Binding, peer *tls.ConnectionState) bool {
 	if peer == nil || !peer.HandshakeComplete || peer.Version != tls.VersionTLS13 ||
 		len(peer.PeerCertificates) == 0 || len(peer.VerifiedChains) == 0 {
 		return false
@@ -149,14 +159,14 @@ func (g *Gate) verifiedExecutor(peer *tls.ConnectionState) bool {
 		len(signedLeaf.URIs) != 1 || signedLeaf.URIs[0] == nil ||
 		len(signedLeaf.DNSNames) != 0 || len(signedLeaf.EmailAddresses) != 0 ||
 		len(signedLeaf.IPAddresses) != 0 ||
-		signedLeaf.URIs[0].String() != g.binding.ExecutorSPIFFEID {
+		signedLeaf.URIs[0].String() != binding.ExecutorSPIFFEID {
 		return false
 	}
 
 	transportVerified := false
 	for _, chain := range peer.VerifiedChains {
 		if len(chain) > 0 && chain[0] != nil && chain[0].Equal(signedLeaf) &&
-			chain[len(chain)-1] != nil && chain[len(chain)-1].Equal(g.binding.ClientRoot) {
+			chain[len(chain)-1] != nil && chain[len(chain)-1].Equal(binding.ClientRoot) {
 			transportVerified = true
 			break
 		}
@@ -165,7 +175,7 @@ func (g *Gate) verifiedExecutor(peer *tls.ConnectionState) bool {
 		return false
 	}
 	roots := x509.NewCertPool()
-	roots.AddCert(g.binding.ClientRoot)
+	roots.AddCert(binding.ClientRoot)
 	intermediates := x509.NewCertPool()
 	for _, cert := range peer.PeerCertificates[1:] {
 		if cert == nil || len(cert.Raw) == 0 {
@@ -211,7 +221,7 @@ func (g *Gate) Check(
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: context: %w", ErrUnavailable, err)
 	}
-	if !g.verifiedExecutor(peer) ||
+	if !verifiedExecutor(g.binding, peer) ||
 		resolved.TenantID != g.binding.TenantID ||
 		resolved.Audience != g.binding.Audience ||
 		!uuidRE.MatchString(permitID) || !uuidRE.MatchString(attemptID) {
@@ -221,13 +231,21 @@ func (g *Gate) Check(
 		return ErrBlocked
 	}
 
+	return checkFresh(ctx, peer, g.binding,
+		func() error { return g.live.VerifyCurrent(ctx, g.binding.ExecutorSPIFFEID, permitID, attemptID, resolved) },
+		func() error { return g.ledger.InspectPreEffectLedger(ctx, permitID, attemptID, resolved) })
+}
+
+// checkFresh preserves the same ordering and cancellation fences for both
+// legacy and resolved-action gates. It never performs a protected effect.
+func checkFresh(ctx context.Context, peer *tls.ConnectionState, binding Binding, live, ledger func() error) error {
 	// Require two fresh, ordered pairs. Neither admission nor a previous
 	// successful ledger read is enough to satisfy the final observation.
 	for range 2 {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("%w: context: %w", ErrUnavailable, err)
 		}
-		if err := g.live.VerifyCurrent(ctx, g.binding.ExecutorSPIFFEID, permitID, attemptID, resolved); err != nil {
+		if err := live(); err != nil {
 			if errors.Is(err, ErrLiveDenied) {
 				return fmt.Errorf("%w: live authority denied: %w", ErrBlocked, err)
 			}
@@ -238,7 +256,7 @@ func (g *Gate) Check(
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("%w: context after live authority: %w", ErrUnavailable, err)
 		}
-		if err := g.ledger.InspectPreEffectLedger(ctx, permitID, attemptID, resolved); err != nil {
+		if err := ledger(); err != nil {
 			if isLedgerUnavailable(err) {
 				return fmt.Errorf("%w: ledger inspection: %w", ErrUnavailable, err)
 			}
@@ -252,7 +270,7 @@ func (g *Gate) Check(
 	// Revalidate the signed chain after all source reads so an identity that
 	// expires while those reads run cannot pass. Certificate revocation is
 	// part of the mandatory live authority, not x509.Verify's scope.
-	if !g.verifiedExecutor(peer) {
+	if !verifiedExecutor(binding, peer) {
 		return ErrBlocked
 	}
 	if err := ctx.Err(); err != nil {
