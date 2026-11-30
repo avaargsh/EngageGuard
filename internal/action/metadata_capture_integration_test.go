@@ -53,3 +53,26 @@ func TestMetadataCaptureSubmissionAndResolvedHash(t *testing.T) {
 		}
 	}
 }
+
+// TestMetadataCaptureSharedPythonVector pins the metadata all-string subset
+// consumed by Data Agent. Fixture values are not production authority.
+func TestMetadataCaptureSharedPythonVector(t *testing.T) {
+	resolved := validActionRequest()
+	resolved.Capability.ID = metadataCaptureID
+	resolved.Capability.Version = metadataCaptureVersion
+	resolved.TenantID = "tenant-a"
+	resolved.OperationID = "00000000-0000-4000-8000-000000000001"
+	resolved.Audience = "data-agent"
+	resolved.ToolBindingDigest = strings.Repeat("e", 64)
+	resolved.ResourceRef = "datahub-source.98ecf21ec6a24af5d71c176a9a3f07e312e92d01e70e47fae9be562186e8d640"
+	_, arguments := validMetadataFixture()
+	resolved.Arguments, _ = json.Marshal(arguments)
+	got, err := ActionHash(resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const expected = "8d3409cee98a351f1ec1765905e8540d31f9564dffef112435fa14033ff5db4c"
+	if got != expected {
+		t.Fatalf("metadata ActionHash got %s, want %s", got, expected)
+	}
+}
