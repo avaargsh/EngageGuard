@@ -232,7 +232,9 @@ func (g *Gate) Check(
 	}
 
 	return checkFresh(ctx, peer, g.binding,
-		func() error { return g.live.VerifyCurrent(ctx, g.binding.ExecutorSPIFFEID, permitID, attemptID, resolved) },
+		func() error {
+			return g.live.VerifyCurrent(ctx, g.binding.ExecutorSPIFFEID, permitID, attemptID, resolved)
+		},
 		func() error { return g.ledger.InspectPreEffectLedger(ctx, permitID, attemptID, resolved) })
 }
 
