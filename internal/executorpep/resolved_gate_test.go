@@ -47,7 +47,7 @@ func resolvedActionFixture() action.ActionRequest {
 		ActorID: "actor-a", WorkloadID: "workload-a", AgentID: "agent-a", RunID: "run-a",
 		DecisionID: "decision-a", PlanID: "plan-a", PlanHash: strings.Repeat("a", 64), StepID: "step-a",
 		OperationID: "10000000-0000-4000-8000-000000000003",
-		Capability: action.ActionCapabilityRef{ID: "workspace.write", Version: "1.0.0", ContractSHA256: strings.Repeat("b", 64)},
+		Capability:  action.ActionCapabilityRef{ID: "workspace.write", Version: "1.0.0", ContractSHA256: strings.Repeat("b", 64)},
 		ResourceRef: "workspace-a", Arguments: []byte(`{"path":"docs/output.md","content_sha256":"` + strings.Repeat("c", 64) + `"}`),
 		ToolBindingDigest: strings.Repeat("d", 64), PolicyVersion: "policy-7", Audience: "trusted-workspace-executor",
 	}
