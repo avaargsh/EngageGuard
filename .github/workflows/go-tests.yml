@@ -52,6 +52,15 @@ jobs:
           bash scripts/test-demo-local-admission.sh
       - run: go mod verify
       - run: go test -race -count=1 ./...
+      - name: Require real PostgreSQL approval identity postflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$GUARD_PG_DSN"
+          go test -race -count=1 -v ./internal/approval -run '^(TestReviewServiceIdentityPostflight|TestPostgresApprovalIndependentPools)$' | tee "$RUNNER_TEMP/approval-postflight.log"
+          grep -F -- '--- PASS: TestReviewServiceIdentityPostflight (' "$RUNNER_TEMP/approval-postflight.log"
+          grep -F -- '--- PASS: TestPostgresApprovalIndependentPools/identity_postflight_before_decision' "$RUNNER_TEMP/approval-postflight.log"
+          grep -F -- '--- PASS: TestPostgresApprovalIndependentPools/identity_postflight_before_revocation' "$RUNNER_TEMP/approval-postflight.log"
       - run: go vet ./...
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:

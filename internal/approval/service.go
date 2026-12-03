@@ -99,6 +99,16 @@ func (s *Service) resolve(ctx context.Context, operation, approvalID string, per
 	if err := ctx.Err(); err != nil {
 		return Principal{}, Binding{}, err
 	}
+	// Authority resolution can block on independent services. Recheck the
+	// authenticated principal before any ledger access: the reviewer may
+	// have expired or changed while waiting for those observations.
+	fresh, err := s.identity.ResolveApprovalPrincipal(ctx)
+	if err != nil || fresh != p {
+		return Principal{}, Binding{}, ErrUnauthenticated
+	}
+	if err := ctx.Err(); err != nil {
+		return Principal{}, Binding{}, err
+	}
 	return p, Binding{TenantID: p.TenantID, OperationID: operation, ActionHash: hash, PolicyVersion: resolved.PolicyVersion}, nil
 }
 

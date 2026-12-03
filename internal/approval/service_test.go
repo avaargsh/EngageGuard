@@ -20,16 +20,20 @@ func (x *testIdentity) ResolveApprovalPrincipal(context.Context) (Principal, err
 }
 
 type testReviewAuthority struct {
-	a          action.ActionRequest
-	err        error
-	permission Permission
-	p          Principal
-	calls      int
+	a            action.ActionRequest
+	err          error
+	permission   Permission
+	p            Principal
+	calls        int
+	afterResolve func()
 }
 
 func (x *testReviewAuthority) ResolveForReview(_ context.Context, p Principal, _ string, permission Permission) (action.ActionRequest, error) {
 	x.p, x.permission = p, permission
 	x.calls++
+	if x.afterResolve != nil {
+		x.afterResolve()
+	}
 	return x.a, x.err
 }
 
@@ -57,9 +61,8 @@ func (x *testReviewStore) RevokeApproval(_ context.Context, v Revocation, rev ui
 	return Revoke(x.r, v, x.now)
 }
 
-func TestReviewServiceAuthorityBoundary(t *testing.T) {
-	ctx := context.Background()
-	a := action.ActionRequest{
+func reviewActionFixture() action.ActionRequest {
+	return action.ActionRequest{
 		SchemaVersion: "action-request.v1",
 		TenantID:      "tenant-a",
 		SubjectID:     "subject",
@@ -81,6 +84,11 @@ func TestReviewServiceAuthorityBoundary(t *testing.T) {
 		PolicyVersion:     "policy-1",
 		Audience:          "executor",
 	}
+}
+
+func TestReviewServiceAuthorityBoundary(t *testing.T) {
+	ctx := context.Background()
+	a := reviewActionFixture()
 	hash, err := action.ActionHash(a)
 	if err != nil {
 		t.Fatal(err)
@@ -165,5 +173,43 @@ func TestReviewServiceAuthorityBoundary(t *testing.T) {
 			}
 			tc.run(t, s, i, a, l)
 		})
+	}
+}
+
+// Exercise the service boundary with deterministic identity loss during
+// authority resolution, rather than relying on wall-clock sleeps.
+func TestReviewServiceIdentityPostflight(t *testing.T) {
+	ctx := context.Background()
+	a := reviewActionFixture()
+	for _, tc := range []struct {
+		name   string
+		change func(*testIdentity)
+	}{
+		{"expired", func(i *testIdentity) { i.err = ErrUnauthenticated }},
+		{"actor_changed", func(i *testIdentity) { i.p.ActorID = "different-reviewer" }},
+		{"tenant_changed", func(i *testIdentity) { i.p.TenantID = "different-tenant" }},
+	} {
+		for _, permission := range []Permission{QueryPermission, DecidePermission, RevokePermission} {
+			t.Run(tc.name+"/"+string(permission), func(t *testing.T) {
+				i := &testIdentity{p: Principal{TenantID: a.TenantID, ActorID: "reviewer"}}
+				authority := &testReviewAuthority{a: a, afterResolve: func() { tc.change(i) }}
+				store := &testReviewStore{}
+				s, err := NewService(i, authority, store)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch permission {
+				case QueryPermission:
+					_, err = s.Query(ctx, a.OperationID, "approval")
+				case DecidePermission:
+					_, err = s.Decide(ctx, a.OperationID, "approval", "decision", Approved, 1)
+				case RevokePermission:
+					_, err = s.Revoke(ctx, a.OperationID, "approval", "revocation", 1)
+				}
+				if !errors.Is(err, ErrUnauthenticated) || authority.calls != 1 || store.calls != 0 {
+					t.Fatalf("postflight must deny before ledger access: error=%v authority=%d store=%d", err, authority.calls, store.calls)
+				}
+			})
+		}
 	}
 }
