@@ -1,4 +1,4 @@
--- Isolated migration candidate; not yet registered in the production runner.
+-- Approval v19 candidate. Canonical bytes; schema placeholder is resolved by the migration runner.
 CREATE TABLE __SCHEMA__.guard_approval_events (
   tenant_id text NOT NULL,
   approval_id text NOT NULL,
@@ -11,18 +11,23 @@ CREATE TABLE __SCHEMA__.guard_approval_events (
   CHECK ((snapshot->'Binding'->>'OperationID') IS NOT DISTINCT FROM operation_id),
   CHECK ((snapshot->>'Revision') IS NOT DISTINCT FROM revision::text)
 );
+-- statement break
 CREATE UNIQUE INDEX guard_approval_operation_once ON __SCHEMA__.guard_approval_events (tenant_id, operation_id) WHERE revision = 1;
+-- statement break
 CREATE FUNCTION __SCHEMA__.guard_approval_reject_rewrite() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN RAISE EXCEPTION 'approval history is append-only'; END;
 $$;
+-- statement break
 CREATE TRIGGER guard_approval_no_rewrite BEFORE UPDATE OR DELETE OR TRUNCATE ON __SCHEMA__.guard_approval_events
 FOR EACH STATEMENT EXECUTE FUNCTION __SCHEMA__.guard_approval_reject_rewrite();
+-- statement break
 REVOKE ALL ON __SCHEMA__.guard_approval_events FROM PUBLIC;
 
 -- Necessary-only state conformance. Authentication and least-privilege
 -- deployment are separate gates. Unique keys arbitrate concurrent inserts;
 -- a visible predecessor is required and immutable, so no UPDATE lock is needed.
+-- statement break
 CREATE FUNCTION __SCHEMA__.guard_approval_validate_append() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
@@ -124,7 +129,10 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+-- statement break
 CREATE TRIGGER guard_approval_validate_append BEFORE INSERT ON __SCHEMA__.guard_approval_events
 FOR EACH ROW EXECUTE FUNCTION __SCHEMA__.guard_approval_validate_append();
+-- statement break
 ALTER TABLE __SCHEMA__.guard_approval_events ENABLE ALWAYS TRIGGER guard_approval_validate_append;
+-- statement break
 ALTER TABLE __SCHEMA__.guard_approval_events ENABLE ALWAYS TRIGGER guard_approval_no_rewrite;
