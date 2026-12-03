@@ -73,14 +73,17 @@ func TestApprovalLedgerRoleConformance(t *testing.T) {
 		for _, tc := range []struct {
 			name, grant, revoke string
 		}{
-			{"reader column insert", "GRANT INSERT (snapshot) ON "+table+" TO "+reader, "REVOKE INSERT (snapshot) ON "+table+" FROM "+reader},
-			{"writer column update", "GRANT UPDATE (snapshot) ON "+table+" TO "+writer, "REVOKE UPDATE (snapshot) ON "+table+" FROM "+writer},
-			{"writer loses insert", "REVOKE INSERT ON "+table+" FROM "+writer, "GRANT INSERT ON "+table+" TO "+writer},
-			{"reader loses select", "REVOKE SELECT ON "+table+" FROM "+reader, "GRANT SELECT ON "+table+" TO "+reader},
-			{"public insert", "GRANT INSERT ON "+table+" TO PUBLIC", "REVOKE INSERT ON "+table+" FROM PUBLIC"},
-			{"writer schema create", "GRANT CREATE ON SCHEMA "+schema+" TO "+writer, "REVOKE CREATE ON SCHEMA "+schema+" FROM "+writer},
-			{"reader inherits writer", "GRANT "+writer+" TO "+reader, "REVOKE "+writer+" FROM "+reader},
-			{"writer trigger privilege", "GRANT TRIGGER ON "+table+" TO "+writer, "REVOKE TRIGGER ON "+table+" FROM "+writer},
+			{"reader column insert", "GRANT INSERT (snapshot) ON " + table + " TO " + reader, "REVOKE INSERT (snapshot) ON " + table + " FROM " + reader},
+			{"writer column update", "GRANT UPDATE (snapshot) ON " + table + " TO " + writer, "REVOKE UPDATE (snapshot) ON " + table + " FROM " + writer},
+			{"writer loses insert", "REVOKE INSERT ON " + table + " FROM " + writer, "GRANT INSERT ON " + table + " TO " + writer},
+			{"reader loses select", "REVOKE SELECT ON " + table + " FROM " + reader, "GRANT SELECT ON " + table + " TO " + reader},
+			{"public insert", "GRANT INSERT ON " + table + " TO PUBLIC", "REVOKE INSERT ON " + table + " FROM PUBLIC"},
+			{"public read", "GRANT SELECT ON " + table + " TO PUBLIC", "REVOKE SELECT ON " + table + " FROM PUBLIC"},
+			{"public column read", "GRANT SELECT (snapshot) ON " + table + " TO PUBLIC", "REVOKE SELECT (snapshot) ON " + table + " FROM PUBLIC"},
+			{"public schema usage", "GRANT USAGE ON SCHEMA " + schema + " TO PUBLIC", "REVOKE USAGE ON SCHEMA " + schema + " FROM PUBLIC"},
+			{"writer schema create", "GRANT CREATE ON SCHEMA " + schema + " TO " + writer, "REVOKE CREATE ON SCHEMA " + schema + " FROM " + writer},
+			{"reader inherits writer", "GRANT " + writer+" TO " + reader, "REVOKE " + writer+" FROM " + reader},
+			{"writer trigger privilege", "GRANT TRIGGER ON " + table + " TO " + writer, "REVOKE TRIGGER ON " + table + " FROM " + writer},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				exec(tc.grant)
@@ -107,8 +110,8 @@ func TestApprovalLedgerRoleConformance(t *testing.T) {
 	now = now.UTC()
 	zero := time.Time{}.UTC()
 	s := map[string]any{
-		"ID": "approval-1",
-		"Binding": map[string]string{"TenantID": "tenant-a", "OperationID": "op-1", "ActionHash": strings.Repeat("a", 64), "PolicyVersion": "policy-1"},
+		"ID":        "approval-1",
+		"Binding":   map[string]string{"TenantID": "tenant-a", "OperationID": "op-1", "ActionHash": strings.Repeat("a", 64), "PolicyVersion": "policy-1"},
 		"Requester": "requester", "Status": "PENDING", "Revision": 1,
 		"CreatedAt": now, "ExpiresAt": now.Add(time.Minute),
 		"DecisionID": "", "Reviewer": "", "DecidedAt": zero,

@@ -54,6 +54,28 @@ func VerifyApprovalRoleSeparation(ctx context.Context, db *sql.DB, schema, write
 	if err != nil || !ownersDistinct {
 		return fail("permanent pinned ledger or separate ownership missing", err)
 	}
+	// PUBLIC has no role OID suitable for has_table_privilege(role,...).
+	// Inspect explicit ACL entries, including column-level grants. Otherwise
+	// a PUBLIC SELECT could be invisible to checks of two allowed readers.
+	var publicGrant bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_namespace n
+			CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a
+			WHERE n.oid=$1::oid AND a.grantee=0
+			UNION ALL
+			SELECT 1 FROM pg_catalog.pg_class c
+			CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+			WHERE c.oid=$2::oid AND a.grantee=0
+			UNION ALL
+			SELECT 1 FROM pg_catalog.pg_attribute c
+			CROSS JOIN LATERAL pg_catalog.aclexplode(c.attacl) a
+			WHERE c.attrelid=$2::oid AND c.attnum>0 AND NOT c.attisdropped AND a.grantee=0
+		)
+	`, namespace, relation).Scan(&publicGrant)
+	if err != nil || publicGrant {
+		return fail("unexpected PUBLIC schema, ledger or column grant", err)
+	}
 	for _, role := range []string{writer, reader} {
 		var roleSafe, membershipSafe bool
 		err = tx.QueryRowContext(ctx, `
