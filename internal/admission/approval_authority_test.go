@@ -56,7 +56,7 @@ func TestComposedReviewAuthorityExactAcceptedSource(t *testing.T) {
 	principal := approval.Principal{TenantID: "tenant", ActorID: "reviewer"}
 	submission := action.ActionSubmission{
 		SchemaVersion: "action-submission.v1",
-		RunID: "run", DecisionID: "decision", PlanID: "plan", PlanHash: strings.Repeat("a", 64),
+		RunID:         "run", DecisionID: "decision", PlanID: "plan", PlanHash: strings.Repeat("a", 64),
 		StepID: "step", Capability: action.ActionCapabilitySelector{ID: "sre.metrics.read", Version: "1.0.0"},
 		ResourceRef: "resource", Arguments: json.RawMessage(`{"name":"metric"}`),
 	}
@@ -71,10 +71,10 @@ func TestComposedReviewAuthorityExactAcceptedSource(t *testing.T) {
 	source := postgres.AcceptedSubmission{Operation: postgres.Operation{TenantID: "tenant", OperationID: "op", Status: "ACCEPTED", SubmissionDigest: digest}, Raw: raw}
 	resolved := action.ActionRequest{
 		SchemaVersion: "action-request.v1",
-		TenantID: "tenant", SubjectID: "subject", ActorID: "requester", WorkloadID: "runtime", AgentID: "agent",
+		TenantID:      "tenant", SubjectID: "subject", ActorID: "requester", WorkloadID: "runtime", AgentID: "agent",
 		RunID: submission.RunID, DecisionID: submission.DecisionID, PlanID: submission.PlanID, PlanHash: submission.PlanHash,
 		StepID: submission.StepID, OperationID: "op",
-		Capability: action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: strings.Repeat("b", 64)},
+		Capability:  action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: strings.Repeat("b", 64)},
 		ResourceRef: submission.ResourceRef, Arguments: json.RawMessage(`{ "name": "metric" }`),
 		ToolBindingDigest: strings.Repeat("c", 64), PolicyVersion: "policy", Audience: "executor",
 	}
@@ -85,15 +85,31 @@ func TestComposedReviewAuthorityExactAcceptedSource(t *testing.T) {
 		calls  int
 	}{
 		{"exact source", func(*reviewAcceptedStub, *reviewResolvedStub, *reviewPermissionStub) {}, nil, 1},
-		{"missing accepted source", func(s *reviewAcceptedStub, _ *reviewResolvedStub, _ *reviewPermissionStub) { s.err = postgres.ErrSnapshotMissing }, approval.ErrForbidden, 0},
-		{"corrupt digest", func(s *reviewAcceptedStub, _ *reviewResolvedStub, _ *reviewPermissionStub) { s.value.Operation.SubmissionDigest = strings.Repeat("0", 64) }, approval.ErrAuthority, 0},
-		{"wrong source tenant", func(s *reviewAcceptedStub, _ *reviewResolvedStub, _ *reviewPermissionStub) { s.value.Operation.TenantID = "other" }, approval.ErrAuthority, 0},
-		{"unaccepted source", func(s *reviewAcceptedStub, _ *reviewResolvedStub, _ *reviewPermissionStub) { s.value.Operation.Status = "PENDING" }, approval.ErrAuthority, 0},
-		{"resolved wrong operation", func(_ *reviewAcceptedStub, r *reviewResolvedStub, _ *reviewPermissionStub) { r.value.OperationID = "other" }, approval.ErrAuthority, 0},
+		{"missing accepted source", func(s *reviewAcceptedStub, _ *reviewResolvedStub, _ *reviewPermissionStub) {
+			s.err = postgres.ErrSnapshotMissing
+		}, approval.ErrForbidden, 0},
+		{"corrupt digest", func(s *reviewAcceptedStub, _ *reviewResolvedStub, _ *reviewPermissionStub) {
+			s.value.Operation.SubmissionDigest = strings.Repeat("0", 64)
+		}, approval.ErrAuthority, 0},
+		{"wrong source tenant", func(s *reviewAcceptedStub, _ *reviewResolvedStub, _ *reviewPermissionStub) {
+			s.value.Operation.TenantID = "other"
+		}, approval.ErrAuthority, 0},
+		{"unaccepted source", func(s *reviewAcceptedStub, _ *reviewResolvedStub, _ *reviewPermissionStub) {
+			s.value.Operation.Status = "PENDING"
+		}, approval.ErrAuthority, 0},
+		{"resolved wrong operation", func(_ *reviewAcceptedStub, r *reviewResolvedStub, _ *reviewPermissionStub) {
+			r.value.OperationID = "other"
+		}, approval.ErrAuthority, 0},
 		{"resolved wrong plan", func(_ *reviewAcceptedStub, r *reviewResolvedStub, _ *reviewPermissionStub) { r.value.PlanID = "other" }, approval.ErrAuthority, 0},
-		{"resolved changed arguments", func(_ *reviewAcceptedStub, r *reviewResolvedStub, _ *reviewPermissionStub) { r.value.Arguments = json.RawMessage(`{"name":"other"}`) }, approval.ErrAuthority, 0},
-		{"permission denied", func(_ *reviewAcceptedStub, _ *reviewResolvedStub, p *reviewPermissionStub) { p.err = approval.ErrForbidden }, approval.ErrForbidden, 1},
-		{"permission source outage", func(_ *reviewAcceptedStub, _ *reviewResolvedStub, p *reviewPermissionStub) { p.err = errors.New("offline") }, approval.ErrAuthority, 1},
+		{"resolved changed arguments", func(_ *reviewAcceptedStub, r *reviewResolvedStub, _ *reviewPermissionStub) {
+			r.value.Arguments = json.RawMessage(`{"name":"other"}`)
+		}, approval.ErrAuthority, 0},
+		{"permission denied", func(_ *reviewAcceptedStub, _ *reviewResolvedStub, p *reviewPermissionStub) {
+			p.err = approval.ErrForbidden
+		}, approval.ErrForbidden, 1},
+		{"permission source outage", func(_ *reviewAcceptedStub, _ *reviewResolvedStub, p *reviewPermissionStub) {
+			p.err = errors.New("offline")
+		}, approval.ErrAuthority, 1},
 		{"policy changed during authorization", func(_ *reviewAcceptedStub, r *reviewResolvedStub, _ *reviewPermissionStub) { r.drift = true }, approval.ErrAuthority, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
