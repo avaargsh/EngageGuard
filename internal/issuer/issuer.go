@@ -188,6 +188,15 @@ func (s *Service) Issue(ctx context.Context, resolved action.ActionRequest) (Sco
 		return zero, fmt.Errorf("%w: invalid resolved ActionRequest v1", ErrDenied)
 	}
 
+	var sandboxAttempt string
+	if resolved.Capability.ID == action.SandboxOCIStartCapability {
+		binding, err := resolved.OCIStartBinding()
+		if err != nil {
+			return zero, ErrDenied
+		}
+		sandboxAttempt = binding.RuntimeAttemptID
+	}
+
 	auth, err := s.authority.VerifyIssue(ctx, resolved)
 	if err != nil {
 		if errors.Is(err, ErrDenied) || errors.Is(err, ErrConflict) {
@@ -204,6 +213,7 @@ func (s *Service) Issue(ctx context.Context, resolved action.ActionRequest) (Sco
 	expiresAt := auth.ValidUntil.UTC().Truncate(time.Microsecond)
 	if auth.TenantID != resolved.TenantID ||
 		auth.RunID != resolved.RunID ||
+		(sandboxAttempt != "" && auth.RuntimeAttemptID != sandboxAttempt) ||
 		auth.DecisionID != resolved.DecisionID ||
 		auth.PlanID != resolved.PlanID ||
 		auth.PlanHash != resolved.PlanHash ||
