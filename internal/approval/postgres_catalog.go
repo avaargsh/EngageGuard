@@ -84,7 +84,7 @@ func verifyApprovalCatalog(ctx context.Context, tx *sql.Tx, schema, table string
 	`, oid).Scan(&triggerCount); err != nil || triggerCount != 2 {
 		return fail("unexpected trigger count", err)
 	}
-	source := strings.ReplaceAll(approvalCatalogSource, "__SCHEMA__", "\"" + schema + "\"")
+	source := strings.ReplaceAll(approvalCatalogSource, "__SCHEMA__", "\""+schema+"\"")
 	for _, spec := range []struct {
 		trigger, function string
 		kind              int
