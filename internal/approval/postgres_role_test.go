@@ -65,6 +65,41 @@ func TestApprovalLedgerRoleConformance(t *testing.T) {
 	exec("GRANT USAGE ON SCHEMA " + schema + " TO " + writer + ", " + reader)
 	exec("GRANT SELECT, INSERT ON " + table + " TO " + writer)
 	exec("GRANT SELECT ON " + table + " TO " + reader)
+	t.Run("role audit accepts least privilege and rejects drift", func(t *testing.T) {
+		verify := func() error { return VerifyApprovalRoleSeparation(ctx, db, schema, writer, reader) }
+		if err := verify(); err != nil {
+			t.Fatalf("least privilege fixture: %v", err)
+		}
+		for _, tc := range []struct {
+			name, grant, revoke string
+		}{
+			{"reader column insert", "GRANT INSERT (snapshot) ON "+table+" TO "+reader, "REVOKE INSERT (snapshot) ON "+table+" FROM "+reader},
+			{"writer column update", "GRANT UPDATE (snapshot) ON "+table+" TO "+writer, "REVOKE UPDATE (snapshot) ON "+table+" FROM "+writer},
+			{"writer loses insert", "REVOKE INSERT ON "+table+" FROM "+writer, "GRANT INSERT ON "+table+" TO "+writer},
+			{"reader loses select", "REVOKE SELECT ON "+table+" FROM "+reader, "GRANT SELECT ON "+table+" TO "+reader},
+			{"public insert", "GRANT INSERT ON "+table+" TO PUBLIC", "REVOKE INSERT ON "+table+" FROM PUBLIC"},
+			{"writer schema create", "GRANT CREATE ON SCHEMA "+schema+" TO "+writer, "REVOKE CREATE ON SCHEMA "+schema+" FROM "+writer},
+			{"reader inherits writer", "GRANT "+writer+" TO "+reader, "REVOKE "+writer+" FROM "+reader},
+			{"writer trigger privilege", "GRANT TRIGGER ON "+table+" TO "+writer, "REVOKE TRIGGER ON "+table+" FROM "+writer},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(tc.grant)
+				defer exec(tc.revoke)
+				if err := verify(); !errors.Is(err, ErrApprovalRoleUnsafe) {
+					t.Fatalf("unsafe grants accepted: %v", err)
+				}
+			})
+			if err := verify(); err != nil {
+				t.Fatalf("restored privileges rejected: %v", err)
+			}
+		}
+		if err := VerifyApprovalRoleSeparation(ctx, db, schema, writer, writer); !errors.Is(err, ErrApprovalRoleUnsafe) {
+			t.Fatalf("identical roles accepted: %v", err)
+		}
+		if err := VerifyApprovalRoleSeparation(ctx, db, schema+"_missing", writer, reader); !errors.Is(err, ErrApprovalRoleUnsafe) {
+			t.Fatalf("missing schema accepted: %v", err)
+		}
+	})
 	var now time.Time
 	if err := db.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
 		t.Fatal(err)
