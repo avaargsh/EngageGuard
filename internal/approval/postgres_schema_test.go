@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -150,6 +152,56 @@ func TestApprovalSchemaConformance(t *testing.T) {
 		if err := insert(db, s); err == nil {
 			t.Fatal("backdated expired decision accepted")
 		}
+	})
+	assertConstraint := func(t *testing.T, err error) {
+		t.Helper()
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+			t.Fatalf("want check violation, got %v", err)
+		}
+	}
+	t.Run("reject missing and null audit fields", func(t *testing.T) {
+		s := snapshot("shape", "op-shape", 1, "PENDING")
+		delete(s, "RevokedBy")
+		assertConstraint(t, insert(db, s))
+		s["RevokedBy"] = nil
+		assertConstraint(t, insert(db, s))
+	})
+	t.Run("reject invalid action digest", func(t *testing.T) {
+		s := snapshot("digest", "op-digest", 1, "PENDING")
+		s["Binding"].(map[string]string)["ActionHash"] = "not-a-hash"
+		assertConstraint(t, insert(db, s))
+	})
+	t.Run("reject future audit time", func(t *testing.T) {
+		s := snapshot("future", "op-future", 1, "PENDING")
+		s["CreatedAt"], s["ExpiresAt"] = now.Add(time.Hour), now.Add(2*time.Hour)
+		assertConstraint(t, insert(db, s))
+	})
+	t.Run("pending revocation blocks later decision", func(t *testing.T) {
+		mustInsert(snapshot("cancel", "op-cancel", 1, "PENDING"))
+		s := snapshot("cancel", "op-cancel", 2, "PENDING")
+		s["RevocationID"], s["RevokedBy"], s["RevokedAt"] = "cancel-1", "admin", now
+		mustInsert(s)
+		next := approved("cancel", "op-cancel")
+		next["Revision"] = 3
+		assertConstraint(t, insert(db, next))
+	})
+	t.Run("reject backdated decision after real database expiry", func(t *testing.T) {
+		var created time.Time
+		if err := db.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&created); err != nil {
+			t.Fatal(err)
+		}
+		created = created.UTC()
+		expires := created.Add(2 * time.Second)
+		s := snapshot("clock", "op-clock", 1, "PENDING")
+		s["CreatedAt"], s["ExpiresAt"] = created, expires
+		mustInsert(s)
+		if _, err := db.ExecContext(ctx, "SELECT pg_sleep(2.1)"); err != nil {
+			t.Fatal(err)
+		}
+		next := approved("clock", "op-clock")
+		next["CreatedAt"], next["ExpiresAt"], next["DecidedAt"] = created, expires, created
+		assertConstraint(t, insert(db, next))
 	})
 	t.Run("reject history deletion", func(t *testing.T) {
 		if _, err := db.ExecContext(ctx, "DELETE FROM "+table); err == nil {
