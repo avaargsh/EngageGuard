@@ -1,0 +1,169 @@
+package approval
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/avaargsh/EngageGuard/internal/action"
+)
+
+type testIdentity struct {
+	p   Principal
+	err error
+}
+
+func (x *testIdentity) ResolveApprovalPrincipal(context.Context) (Principal, error) {
+	return x.p, x.err
+}
+
+type testReviewAuthority struct {
+	a          action.ActionRequest
+	err        error
+	permission Permission
+	p          Principal
+	calls      int
+}
+
+func (x *testReviewAuthority) ResolveForReview(_ context.Context, p Principal, _ string, permission Permission) (action.ActionRequest, error) {
+	x.p, x.permission = p, permission
+	x.calls++
+	return x.a, x.err
+}
+
+type testReviewStore struct {
+	r       Record
+	now     time.Time
+	calls   int
+	lastD   Decision
+	lastV   Revocation
+	lastRev uint64
+}
+
+func (x *testReviewStore) Get(_ context.Context, _ Binding, _ string) (Record, error) {
+	x.calls++
+	return x.r, nil
+}
+func (x *testReviewStore) DecideApproval(_ context.Context, d Decision, rev uint64) (Record, error) {
+	x.calls++
+	x.lastD, x.lastRev = d, rev
+	return Decide(x.r, d, x.now)
+}
+func (x *testReviewStore) RevokeApproval(_ context.Context, v Revocation, rev uint64) (Record, error) {
+	x.calls++
+	x.lastV, x.lastRev = v, rev
+	return Revoke(x.r, v, x.now)
+}
+
+func TestReviewServiceAuthorityBoundary(t *testing.T) {
+	ctx := context.Background()
+	a := action.ActionRequest{
+		SchemaVersion: "action-request.v1",
+		TenantID:      "tenant-a",
+		SubjectID:     "subject",
+		ActorID:       "requester",
+		WorkloadID:    "workload",
+		AgentID:       "agent",
+		RunID:         "run",
+		DecisionID:    "decision",
+		PlanID:        "plan",
+		PlanHash:      strings.Repeat("a", 64),
+		StepID:        "step",
+		OperationID:   "op",
+		Capability: action.ActionCapabilityRef{
+			ID: "sre.metrics.read", Version: "1.0.0", ContractSHA256: strings.Repeat("b", 64),
+		},
+		ResourceRef:       "resource",
+		Arguments:         []byte("{}"),
+		ToolBindingDigest: strings.Repeat("c", 64),
+		PolicyVersion:     "policy-1",
+		Audience:          "executor",
+	}
+	hash, err := action.ActionHash(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Binding{TenantID: a.TenantID, OperationID: a.OperationID, ActionHash: hash, PolicyVersion: a.PolicyVersion}
+	now := time.Now().UTC()
+	initial, err := New("approval", b, "requester", now, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, *Service, *testIdentity, *testReviewAuthority, *testReviewStore)
+	}{
+		{"trusted decision binding", func(t *testing.T, s *Service, i *testIdentity, a *testReviewAuthority, l *testReviewStore) {
+			got, err := s.Decide(ctx, "op", "approval", "d1", Approved, 1)
+			if err != nil || got.Status != Approved || l.lastD.Binding != b || l.lastD.Reviewer != i.p.ActorID || l.lastRev != 1 || a.permission != DecidePermission {
+				t.Fatalf("wrong decision binding: %+v %v", got, err)
+			}
+		}},
+		{"query permission", func(t *testing.T, s *Service, _ *testIdentity, a *testReviewAuthority, l *testReviewStore) {
+			if got, err := s.Query(ctx, "op", "approval"); err != nil || got != initial || a.permission != QueryPermission || l.calls != 1 {
+				t.Fatalf("query: %+v %v", got, err)
+			}
+		}},
+		{"authority outage", func(t *testing.T, s *Service, _ *testIdentity, a *testReviewAuthority, l *testReviewStore) {
+			a.err = errors.New("offline")
+			if _, err := s.Decide(ctx, "op", "approval", "d1", Approved, 1); !errors.Is(err, ErrAuthority) || l.calls != 0 {
+				t.Fatalf("outage: %v, calls=%d", err, l.calls)
+			}
+		}},
+		{"permission denied", func(t *testing.T, s *Service, _ *testIdentity, a *testReviewAuthority, l *testReviewStore) {
+			a.err = ErrForbidden
+			if _, err := s.Revoke(ctx, "op", "approval", "r1", 1); !errors.Is(err, ErrForbidden) || l.calls != 0 {
+				t.Fatalf("denial: %v", err)
+			}
+		}},
+		{"cross tenant source", func(t *testing.T, s *Service, _ *testIdentity, a *testReviewAuthority, l *testReviewStore) {
+			a.a.TenantID = "tenant-b"
+			if _, err := s.Query(ctx, "op", "approval"); !errors.Is(err, ErrAuthority) || l.calls != 0 {
+				t.Fatalf("tenant mismatch: %v", err)
+			}
+		}},
+		{"wrong operation source", func(t *testing.T, s *Service, _ *testIdentity, a *testReviewAuthority, l *testReviewStore) {
+			a.a.OperationID = "other"
+			if _, err := s.Query(ctx, "op", "approval"); !errors.Is(err, ErrAuthority) || l.calls != 0 {
+				t.Fatalf("operation mismatch: %v", err)
+			}
+		}},
+		{"policy drift rejects stale evidence", func(t *testing.T, s *Service, _ *testIdentity, a *testReviewAuthority, l *testReviewStore) {
+			a.a.PolicyVersion = "policy-2"
+			if _, err := s.Query(ctx, "op", "approval"); !errors.Is(err, ErrAuthority) {
+				t.Fatalf("stale evidence: %v", err)
+			}
+		}},
+		{"identity unavailable", func(t *testing.T, s *Service, i *testIdentity, a *testReviewAuthority, l *testReviewStore) {
+			i.err = errors.New("offline")
+			if _, err := s.Query(ctx, "op", "approval"); !errors.Is(err, ErrUnauthenticated) || a.calls != 0 || l.calls != 0 {
+				t.Fatalf("unauthenticated: %v", err)
+			}
+		}},
+		{"self approval rejected", func(t *testing.T, s *Service, i *testIdentity, _ *testReviewAuthority, l *testReviewStore) {
+			i.p.ActorID = initial.Requester
+			if _, err := s.Decide(ctx, "op", "approval", "d1", Approved, 1); !errors.Is(err, ErrInvalid) || l.lastD.Reviewer != initial.Requester {
+				t.Fatalf("self approval: %v", err)
+			}
+		}},
+		{"revocation principal", func(t *testing.T, s *Service, i *testIdentity, a *testReviewAuthority, l *testReviewStore) {
+			got, err := s.Revoke(ctx, "op", "approval", "r1", 1)
+			if err != nil || got.RevokedAt.IsZero() || l.lastV.Actor != i.p.ActorID || l.lastV.Binding != b || a.permission != RevokePermission {
+				t.Fatalf("revocation: %+v %v", got, err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := &testIdentity{p: Principal{TenantID: b.TenantID, ActorID: "reviewer"}}
+			a := &testReviewAuthority{a: a}
+			l := &testReviewStore{r: initial, now: now.Add(time.Second)}
+			s, err := NewService(i, a, l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.run(t, s, i, a, l)
+		})
+	}
+}
