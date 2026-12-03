@@ -107,10 +107,12 @@ func TestApprovalSchemaConformance(t *testing.T) {
 		}
 	})
 	t.Run("reject self approval", func(t *testing.T) {
-		s := approved("valid", "op-valid")
+		mustInsert(snapshot("self", "op-self", 1, "PENDING"))
+		s := approved("self", "op-self")
 		s["Reviewer"] = "requester"
-		if err := insert(db, s); err == nil {
-			t.Fatal("self approval accepted")
+		var pgErr *pgconn.PgError
+		if err := insert(db, s); !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+			t.Fatalf("want self approval check violation, got %v", err)
 		}
 	})
 	// Use a separate identity so earlier RED failures cannot poison this test.

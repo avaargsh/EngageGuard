@@ -56,13 +56,13 @@ BEGIN
   END IF;
   FOREACH k IN ARRAY binding_keys LOOP
     IF jsonb_typeof(b->k) IS DISTINCT FROM 'string'
-       OR NOT ((b->>k) COLLATE "C" ~ '^[!-~]{1,512}$') THEN
+       OR NOT (length(b->>k) BETWEEN 1 AND 512 AND (b->>k) COLLATE "C" ~ '^[!-~]+$') THEN
       RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='invalid approval binding';
     END IF;
   END LOOP;
   IF NOT ((b->>'ActionHash') COLLATE "C" ~ '^[0-9a-f]{64}$')
-     OR NOT ((s->>'ID') COLLATE "C" ~ '^[!-~]{1,512}$')
-     OR NOT ((s->>'Requester') COLLATE "C" ~ '^[!-~]{1,512}$') THEN
+     OR NOT (length(s->>'ID') BETWEEN 1 AND 512 AND (s->>'ID') COLLATE "C" ~ '^[!-~]+$')
+     OR NOT (length(s->>'Requester') BETWEEN 1 AND 512 AND (s->>'Requester') COLLATE "C" ~ '^[!-~]+$') THEN
     RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='invalid approval identity';
   END IF;
   -- Require finite, explicit UTC-offset timestamps; reject special PostgreSQL
@@ -103,8 +103,8 @@ BEGIN
   IF revoked = zero_time THEN
     IF NEW.revision <> 2 OR p->>'Status' <> 'PENDING'
        OR s->>'Status' NOT IN ('APPROVED','REJECTED')
-       OR NOT ((s->>'DecisionID') COLLATE "C" ~ '^[!-~]{1,512}$')
-       OR NOT ((s->>'Reviewer') COLLATE "C" ~ '^[!-~]{1,512}$')
+       OR NOT (length(s->>'DecisionID') BETWEEN 1 AND 512 AND (s->>'DecisionID') COLLATE "C" ~ '^[!-~]+$')
+       OR NOT (length(s->>'Reviewer') BETWEEN 1 AND 512 AND (s->>'Reviewer') COLLATE "C" ~ '^[!-~]+$')
        OR s->>'Reviewer' = s->>'Requester'
        OR decided < created OR decided >= expires OR decided > db_now
        OR expires <= db_now
@@ -113,8 +113,8 @@ BEGIN
       RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='invalid approval decision transition';
     END IF;
   ELSE
-    IF NOT ((s->>'RevocationID') COLLATE "C" ~ '^[!-~]{1,512}$')
-       OR NOT ((s->>'RevokedBy') COLLATE "C" ~ '^[!-~]{1,512}$')
+    IF NOT (length(s->>'RevocationID') BETWEEN 1 AND 512 AND (s->>'RevocationID') COLLATE "C" ~ '^[!-~]+$')
+       OR NOT (length(s->>'RevokedBy') BETWEEN 1 AND 512 AND (s->>'RevokedBy') COLLATE "C" ~ '^[!-~]+$')
        OR revoked < created OR revoked < decided OR revoked > db_now
        OR s - ARRAY['Revision','RevocationID','RevokedBy','RevokedAt']
           <> p - ARRAY['Revision','RevocationID','RevokedBy','RevokedAt'] THEN
