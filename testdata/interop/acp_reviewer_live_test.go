@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -39,7 +40,7 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 	dsn := required("PGTEST_DSN")
 	binary := required("GUARD_REVIEWER_TEST_BIN")
 	certDir := required("GUARD_REVIEWER_CERT_DIR")
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 	admin, database := isolatedAuthorityRoleTestDatabase(t, ctx, dsn)
 	defer admin.Close(context.Background())
@@ -178,21 +179,60 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 	} {
 		execSQL(stmt)
 	}
+	// Keep one child/client and one Guard approval service alive throughout.
+	// It creates a durable accepted operation and computes the normative hash
+	// using actual Guard code. Only the test policy adopts that fixture binding.
+	cmd := exec.CommandContext(ctx, binary, "-test.v", "-test.run", "^TestExternalLiveACPReviewerClient$")
+	cmd.Env = []string{
+		"GUARD_LIVE_REVIEWER=1", "GUARD_REVIEWER_ORIGIN=" + server.URL,
+		"GUARD_REVIEWER_CERT_DIR=" + certDir, "GUARD_REVIEWER_DSN=" + dsn,
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = stdin.Close()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	scan := bufio.NewScanner(stdout)
+	scan.Buffer(make([]byte, 4096), 1<<20)
+	readMarker := func(prefix string) string {
+		t.Helper()
+		for scan.Scan() {
+			line := scan.Text()
+			t.Log(line)
+			if strings.HasPrefix(line, prefix) {
+				return line
+			}
+		}
+		t.Fatalf("Guard process exited before %s: %v", prefix, scan.Err())
+		return ""
+	}
+	fields := strings.Fields(readMarker("GUARD_LIVE_REVIEWER_READY "))
+	if len(fields) != 3 || !reviewerMutationUUID.MatchString(fields[1]) || !reviewerMutationDigest.MatchString(fields[2]) {
+		t.Fatal("invalid Guard operation/action digest")
+	}
+	operation, actionHash := fields[1], fields[2]
 	verify := func(phase string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, binary, "-test.v", "-test.run", "^TestExternalLiveACPReviewerClient$")
-		cmd.Env = []string{
-			"GUARD_LIVE_REVIEWER=1", "GUARD_REVIEWER_PHASE=" + phase,
-			"GUARD_REVIEWER_ORIGIN=" + server.URL,
-			"GUARD_REVIEWER_CERT=" + filepath.Join(certDir, "client.crt"),
-			"GUARD_REVIEWER_KEY=" + filepath.Join(certDir, "client.key"),
-			"GUARD_REVIEWER_ROOTS=" + filepath.Join(certDir, "ca.crt"),
+		if _, err := fmt.Fprintln(stdin, phase); err != nil {
+			t.Fatal(err)
 		}
-		output, err := cmd.CombinedOutput()
-		t.Logf("%s", output)
-		if err != nil || !strings.Contains(string(output), "GUARD_LIVE_REVIEWER_PASS phase="+phase) ||
-			!strings.Contains(string(output), "--- PASS: TestExternalLiveACPReviewerClient") {
-			t.Fatalf("external Guard phase %s failed or skipped: %v", phase, err)
+		if got := readMarker("GUARD_LIVE_REVIEWER_PASS "); got != "GUARD_LIVE_REVIEWER_PASS phase="+phase {
+			t.Fatalf("unexpected Guard phase: %s", got)
 		}
 	}
 	// Actual ACP bearer introspection uses a disposable HTTPS IdP fixture;
@@ -226,7 +266,7 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 	}
 	issue := admission.ReviewerGrantIntent{
 		TenantID: "tenant-a", ProjectID: "project-1", PrincipalID: "principal-1", ClientID: "client-1",
-		OperationID: "11111111-1111-4111-8111-111111111111", ActionHash: strings.Repeat("a", 64),
+		OperationID: operation, ActionHash: actionHash,
 		Permission: "approval.decide", PolicyRevision: "policy-1", Command: "issue", ExpiresAt: now.Add(5 * time.Minute),
 	}
 	revoke := issue
@@ -358,5 +398,20 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 		t.Fatalf("terminal grant resurrection not denied: %v", err)
 	}
 	verify("revoked")
+	if err := stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var ledgerPass, testPass bool
+	for scan.Scan() {
+		line := scan.Text()
+		t.Log(line)
+		ledgerPass = ledgerPass || strings.Contains(line, "GUARD_LIVE_APPROVAL_LEDGER_PASS operations=1 events=2 permits=0 execution_audit=0 persistent_client=true")
+		testPass = testPass || strings.Contains(line, "--- PASS: TestExternalLiveACPReviewerClient")
+	}
+	err = cmd.Wait()
+	waited = true
+	if err != nil || scan.Err() != nil || !ledgerPass || !testPass {
+		t.Fatalf("persistent Guard approval process failed or skipped: %v scanner=%v", err, scan.Err())
+	}
 	t.Log("ACP_GUARD_REVIEWER_INTEROP_PASS terminal_grants=1 audits=2 production=false")
 }

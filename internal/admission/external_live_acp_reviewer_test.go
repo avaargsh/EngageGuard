@@ -1,20 +1,40 @@
 package admission
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/avaargsh/EngageGuard/internal/acceptance/postgres"
+	"github.com/avaargsh/EngageGuard/internal/action"
 	"github.com/avaargsh/EngageGuard/internal/approval"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
-// The independent ACP fixture starts the actual reviewer handler on a
-// disposable mTLS listener and changes its real PostgreSQL authority.
-// Only this opt-in driver consumes the independently compiled client.
+type liveReviewerResolvedFixture struct{ value action.ActionRequest }
+
+func (f liveReviewerResolvedFixture) ResolveReviewAction(context.Context, postgres.AcceptedSubmission) (action.ActionRequest, error) {
+	return f.value, nil
+}
+
+// One opt-in process retains its actual Guard ACP client and mTLS review
+// handler throughout the authority transitions. The action resolver is a
+// fixture; accepted intent and approval state use real PostgreSQL adapters.
 func TestExternalLiveACPReviewerClient(t *testing.T) {
 	if os.Getenv("GUARD_LIVE_REVIEWER") != "1" {
 		t.Skip("requires pinned external ACP reviewer authority")
@@ -27,14 +47,30 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 		}
 		return value
 	}
-	cert, err := tls.LoadX509KeyPair(required("GUARD_REVIEWER_CERT"), required("GUARD_REVIEWER_KEY"))
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	dir := required("GUARD_REVIEWER_CERT_DIR")
+	loadCert := func(name string) tls.Certificate {
+		t.Helper()
+		cert, err := tls.LoadX509KeyPair(filepath.Join(dir, name+".crt"), filepath.Join(dir, name+".key"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert
+	}
+	cert := loadCert("client")
+	roots := x509.NewCertPool()
+	raw, err := os.ReadFile(filepath.Join(dir, "ca.crt"))
+	if err != nil || !roots.AppendCertsFromPEM(raw) {
+		t.Fatal("missing reviewer authority trust anchor")
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		t.Fatal("missing reviewer CA certificate")
+	}
+	root, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
 		t.Fatal(err)
-	}
-	roots := x509.NewCertPool()
-	pem, err := os.ReadFile(required("GUARD_REVIEWER_ROOTS"))
-	if err != nil || !roots.AppendCertsFromPEM(pem) {
-		t.Fatal("missing reviewer authority trust anchor")
 	}
 	p := approval.Principal{TenantID: "tenant-a", ActorID: "reviewer-1"}
 	client, err := NewACPReviewerClient(required("GUARD_REVIEWER_ORIGIN"),
@@ -43,33 +79,201 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.CloseIdleConnections()
-	const operation = "11111111-1111-4111-8111-111111111111"
-	hash := strings.Repeat("a", 64)
-	ctx := context.Background()
-	check := func(p approval.Principal, op, digest string, permission approval.Permission, want error) {
+
+	config, err := pgx.ParseConfig(required("GUARD_REVIEWER_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := stdlib.OpenDB(*config)
+	defer admin.Close()
+	schema := fmt.Sprintf("guard_reviewer_live_%d", time.Now().UnixNano())
+	if _, err := admin.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := admin.ExecContext(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	}()
+	config.RuntimeParams["search_path"] = schema
+	db := stdlib.OpenDB(*config)
+	defer db.Close()
+	independent := stdlib.OpenDB(*config)
+	defer independent.Close()
+	if err := postgres.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	store, err := postgres.NewWithTrustedSchema(db, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	submission := action.ActionSubmission{
+		SchemaVersion: "action-submission.v1",
+		RunID:         "run", DecisionID: "decision", PlanID: "plan", PlanHash: strings.Repeat("a", 64),
+		StepID: "step", Capability: action.ActionCapabilitySelector{ID: "sre.metrics.read", Version: "1.0.0"},
+		ResourceRef: "resource", Arguments: json.RawMessage(`{"name":"metric"}`),
+	}
+	submitted, err := json.Marshal(submission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, created, err := store.Accept(ctx, p.TenantID, "reviewer-live-submission", submitted)
+	if err != nil || !created || op.Status != "ACCEPTED" {
+		t.Fatalf("accepted intent: %+v %v", op, err)
+	}
+	operation := op.OperationID
+	resolved := action.ActionRequest{
+		SchemaVersion: "action-request.v1",
+		TenantID:      p.TenantID, SubjectID: "subject", ActorID: "requester", WorkloadID: "runtime", AgentID: "agent",
+		RunID: submission.RunID, DecisionID: submission.DecisionID, PlanID: submission.PlanID, PlanHash: submission.PlanHash,
+		StepID: submission.StepID, OperationID: operation,
+		Capability:  action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: strings.Repeat("b", 64)},
+		ResourceRef: submission.ResourceRef, Arguments: submission.Arguments,
+		ToolBindingDigest: strings.Repeat("c", 64), PolicyVersion: "policy-1", Audience: "executor",
+	}
+	hash, err := action.ActionHash(resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := approval.Binding{TenantID: p.TenantID, OperationID: operation, ActionHash: hash, PolicyVersion: resolved.PolicyVersion}
+	ledger, err := approval.NewPostgres(db, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := approval.NewPostgres(independent, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const approvalID = "live-approval"
+	pending, err := ledger.Create(ctx, binding, approvalID, "requester", time.Now().UTC().Truncate(time.Microsecond).Add(5*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority, err := NewComposedReviewAuthority(store, liveReviewerResolvedFixture{value: resolved}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := approval.NewMTLSReviewIdentity("reviewer.test", map[string]approval.Principal{
+		"spiffe://reviewer.test/reviewer/reviewer-1": p,
+	}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := identity.Handler(authority, ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewServer := httptest.NewUnstartedServer(handler)
+	reviewServer.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs: roots, Certificates: []tls.Certificate{loadCert("review-server")}}
+	reviewServer.StartTLS()
+	defer reviewServer.Close()
+
+	newHTTP := func(c tls.Certificate) *http.Client {
+		return &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{c},
+		}}}
+	}
+	reviewer := newHTTP(loadCert("reviewer"))
+	defer reviewer.CloseIdleConnections()
+	workload := newHTTP(cert)
+	defer workload.CloseIdleConnections()
+	post := func(c *http.Client, verb, body string, want int) []byte {
 		t.Helper()
-		if got := client.AuthorizeReviewer(ctx, p, op, digest, permission); !errors.Is(got, want) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reviewServer.URL+"/internal/v1/approvals:"+verb, bytes.NewBufferString(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		res, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		data, err := io.ReadAll(io.LimitReader(res.Body, 4096))
+		if err != nil || res.StatusCode != want {
+			t.Fatalf("review %s: status=%d want=%d err=%v body=%s", verb, res.StatusCode, want, err, data)
+		}
+		return data
+	}
+	decision := fmt.Sprintf(`{"operation_id":%q,"approval_id":%q,"decision_id":"live-decision","outcome":"APPROVED","expected_revision":1}`, operation, approvalID)
+	query := fmt.Sprintf(`{"operation_id":%q,"approval_id":%q}`, operation, approvalID)
+	revoke := fmt.Sprintf(`{"operation_id":%q,"approval_id":%q,"revocation_id":"no-revoke-permission","expected_revision":2}`, operation, approvalID)
+	check := func(principal approval.Principal, op, digest string, permission approval.Permission, want error) {
+		t.Helper()
+		if got := client.AuthorizeReviewer(ctx, principal, op, digest, permission); !errors.Is(got, want) {
 			t.Fatalf("reviewer permission %s: got %v want %v", permission, got, want)
 		}
 	}
-	phase := required("GUARD_REVIEWER_PHASE")
-	switch phase {
-	case "absent", "revoked":
-		check(p, operation, hash, approval.DecidePermission, approval.ErrForbidden)
-	case "acl_drift":
-		check(p, operation, hash, approval.DecidePermission, approval.ErrAuthority)
-	case "active", "restored":
-		check(p, operation, hash, approval.DecidePermission, nil)
-		check(p, operation, hash, approval.DecidePermission, nil)
-		other := p
-		other.ActorID = "different-reviewer"
-		check(other, operation, hash, approval.DecidePermission, approval.ErrForbidden)
-		check(p, "11111111-1111-4111-8111-111111111112", hash, approval.DecidePermission, approval.ErrForbidden)
-		check(p, operation, strings.Repeat("b", 64), approval.DecidePermission, approval.ErrForbidden)
-		check(p, operation, hash, approval.QueryPermission, approval.ErrForbidden)
-		check(p, operation, hash, approval.RevokePermission, approval.ErrForbidden)
-	default:
-		t.Fatal("invalid external reviewer fixture phase")
+	counts := func(events int, want approval.Record) {
+		t.Helper()
+		got, err := reader.Get(ctx, binding, approvalID)
+		if err != nil || got != want {
+			t.Fatalf("independent approval read: %+v want %+v: %v", got, want, err)
+		}
+		var n, operations, permits, effects int
+		err = independent.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM guard_approval_events),(SELECT count(*) FROM guard_action_operations),(SELECT count(*) FROM guard_permits),(SELECT count(*) FROM guard_execution_audit)").Scan(&n, &operations, &permits, &effects)
+		if err != nil || n != events || operations != 1 || permits != 0 || effects != 0 {
+			t.Fatalf("durable state events=%d operations=%d permits=%d effects=%d err=%v", n, operations, permits, effects, err)
+		}
 	}
-	t.Logf("GUARD_LIVE_REVIEWER_PASS phase=%s", phase)
+	counts(1, pending)
+	// The parent issues only this independently computed action digest and
+	// operation. Each message is acknowledged before the next PG mutation.
+	fmt.Printf("GUARD_LIVE_REVIEWER_READY %s %s\n", operation, hash)
+	var approved approval.Record
+	var receipt []byte
+	scanner := bufio.NewScanner(os.Stdin)
+	for _, phase := range []string{"absent", "absent", "active", "acl_drift", "restored", "revoked", "revoked", "revoked"} {
+		if !scanner.Scan() || scanner.Text() != phase {
+			t.Fatalf("missing/out-of-order fixture phase %s: %v", phase, scanner.Err())
+		}
+		switch phase {
+		case "absent":
+			check(p, operation, hash, approval.DecidePermission, approval.ErrForbidden)
+			post(reviewer, "decide", decision, http.StatusForbidden)
+			counts(1, pending)
+		case "acl_drift":
+			check(p, operation, hash, approval.DecidePermission, approval.ErrAuthority)
+			post(reviewer, "decide", decision, http.StatusServiceUnavailable)
+			counts(2, approved)
+		case "active", "restored":
+			check(p, operation, hash, approval.DecidePermission, nil)
+			check(p, operation, hash, approval.DecidePermission, nil)
+			other := p
+			other.ActorID = "different-reviewer"
+			check(other, operation, hash, approval.DecidePermission, approval.ErrForbidden)
+			check(p, "11111111-1111-4111-8111-111111111112", hash, approval.DecidePermission, approval.ErrForbidden)
+			check(p, operation, strings.Repeat("b", 64), approval.DecidePermission, approval.ErrForbidden)
+			check(p, operation, hash, approval.QueryPermission, approval.ErrForbidden)
+			check(p, operation, hash, approval.RevokePermission, approval.ErrForbidden)
+			post(workload, "decide", decision, http.StatusUnauthorized)
+			got := post(reviewer, "decide", decision, http.StatusOK)
+			if phase == "active" {
+				receipt = got
+				approved, err = reader.Get(ctx, binding, approvalID)
+				if err != nil || approved.Revision != 2 || approved.Status != approval.Approved ||
+					approved.Reviewer != p.ActorID || approved.DecisionID != "live-decision" {
+					t.Fatalf("durable decision: %+v %v", approved, err)
+				}
+			}
+			if !bytes.Equal(got, receipt) || !bytes.Equal(post(reviewer, "decide", decision, http.StatusOK), receipt) {
+				t.Fatal("exact decision retry changed its receipt")
+			}
+			post(reviewer, "query", query, http.StatusForbidden)
+			post(reviewer, "revoke", revoke, http.StatusForbidden)
+			counts(2, approved)
+		case "revoked":
+			check(p, operation, hash, approval.DecidePermission, approval.ErrForbidden)
+			post(reviewer, "decide", decision, http.StatusForbidden)
+			// Revoking a reviewer's permission is not itself revoking their
+			// historical approval. A separate approval/Permit lifecycle applies.
+			counts(2, approved)
+		}
+		fmt.Printf("GUARD_LIVE_REVIEWER_PASS phase=%s\n", phase)
+	}
+	if scanner.Scan() || scanner.Err() != nil {
+		t.Fatal("unexpected extra fixture phase")
+	}
+	t.Log("GUARD_LIVE_APPROVAL_LEDGER_PASS operations=1 events=2 permits=0 execution_audit=0 persistent_client=true")
 }
