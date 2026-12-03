@@ -118,6 +118,8 @@ func (h *reviewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var record Record
+	var operation, approvalID, eventID string
+	var outcome Status
 	switch r.URL.Path {
 	case "/internal/v1/approvals:query":
 		var req queryRequest
@@ -125,6 +127,7 @@ func (h *reviewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid query", http.StatusBadRequest)
 			return
 		}
+		operation, approvalID = req.OperationID, req.ApprovalID
 		record, err = h.service.Query(r.Context(), req.OperationID, req.ApprovalID)
 	case "/internal/v1/approvals:decide":
 		var req decideRequest
@@ -132,6 +135,7 @@ func (h *reviewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid decision", http.StatusBadRequest)
 			return
 		}
+		operation, approvalID, eventID, outcome = req.OperationID, req.ApprovalID, req.DecisionID, req.Outcome
 		record, err = h.service.Decide(r.Context(), req.OperationID, req.ApprovalID, req.DecisionID, req.Outcome, req.ExpectedRevision)
 	case "/internal/v1/approvals:revoke":
 		var req revokeRequest
@@ -139,13 +143,16 @@ func (h *reviewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid revocation", http.StatusBadRequest)
 			return
 		}
+		operation, approvalID, eventID = req.OperationID, req.ApprovalID, req.RevocationID
 		record, err = h.service.Revoke(r.Context(), req.OperationID, req.ApprovalID, req.RevocationID, req.ExpectedRevision)
 	}
 	if err != nil {
 		writeReviewError(w, err)
 		return
 	}
-	if !record.valid() {
+	if !record.valid() || record.ID != approvalID || record.Binding.OperationID != operation ||
+		(r.URL.Path == "/internal/v1/approvals:decide" && (record.DecisionID != eventID || record.Status != outcome)) ||
+		(r.URL.Path == "/internal/v1/approvals:revoke" && (record.RevocationID != eventID || record.RevokedAt.IsZero())) {
 		http.Error(w, "invalid review receipt", http.StatusServiceUnavailable)
 		return
 	}
