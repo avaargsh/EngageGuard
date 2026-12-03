@@ -46,6 +46,14 @@ func TestReviewHTTPBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	decided, err := Decide(record, Decision{ID: "d1", ApprovalID: record.ID, Binding: binding, Reviewer: "reviewer", Outcome: Approved}, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := Revoke(record, Revocation{ID: "r1", ApprovalID: record.ID, Binding: binding, Actor: "admin"}, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
 	query := `{"operation_id":"op","approval_id":"approval"}`
 	decision := `{"operation_id":"op","approval_id":"approval","decision_id":"d1","outcome":"APPROVED","expected_revision":1}`
 	revoke := `{"operation_id":"op","approval_id":"approval","revocation_id":"r1","expected_revision":1}`
@@ -69,6 +77,11 @@ func TestReviewHTTPBoundary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := &httpReviewStub{record: record}
+			if tc.name == "decision" {
+				stub.record = decided
+			} else if tc.name == "revoke" {
+				stub.record = revoked
+			}
 			req := httptest.NewRequest(http.MethodPost, "/internal/v1/approvals:"+tc.route, strings.NewReader(tc.body))
 			req.Header.Set("Content-Type", "application/json")
 			out := httptest.NewRecorder()
@@ -90,6 +103,39 @@ func TestReviewHTTPBoundary(t *testing.T) {
 			}
 			if out.Code == 200 && (strings.Contains(out.Body.String(), "action_hash") || strings.Contains(out.Body.String(), "requester")) {
 				t.Fatal("internal evidence leaked")
+			}
+		})
+	}
+	wrongID := record
+	wrongID.ID = "other"
+	wrongOp := record
+	wrongOp.Binding.OperationID = "other"
+	wrongDecision := decided
+	wrongDecision.DecisionID = "other"
+	wrongOutcome := decided
+	wrongOutcome.Status = Rejected
+	wrongRevocation := revoked
+	wrongRevocation.RevocationID = "other"
+	for _, tc := range []struct {
+		name, route, body string
+		record            Record
+	}{
+		{"wrong approval id", "query", query, wrongID},
+		{"wrong operation id", "query", query, wrongOp},
+		{"pending decision receipt", "decide", decision, record},
+		{"wrong decision id", "decide", decision, wrongDecision},
+		{"wrong outcome", "decide", decision, wrongOutcome},
+		{"wrong revocation id", "revoke", revoke, wrongRevocation},
+		{"not revoked", "revoke", revoke, record},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &httpReviewStub{record: tc.record}
+			req := httptest.NewRequest(http.MethodPost, "/internal/v1/approvals:"+tc.route, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			out := httptest.NewRecorder()
+			NewReviewHandler(stub).ServeHTTP(out, req)
+			if out.Code != 503 || stub.calls != 1 {
+				t.Fatalf("unexpected receipt accepted: status=%d calls=%d", out.Code, stub.calls)
 			}
 		})
 	}
