@@ -155,6 +155,7 @@ func TestACPReviewerPermissionClientRejectsUnboundOrUnavailableReceipts(t *testi
 		case "wrong-content-type":
 			w.Header().Set("Content-Type", "text/plain")
 		case "duplicate-content-type":
+			w.Header().Add("Content-Type", "application/json")
 			w.Header().Add("Content-Type", "text/plain")
 		case "cacheable":
 			w.Header().Set("Cache-Control", "public")
@@ -173,7 +174,9 @@ func TestACPReviewerPermissionClientRejectsUnboundOrUnavailableReceipts(t *testi
 		if mode.Load().(string) == "duplicate-field" {
 			body = append(body[:len(body)-1], []byte(`,"tenant_id":"tenant-1"}`)...)
 		}
-		w.Header().Set("Content-Type", "application/json")
+		if len(w.Header().Values("Content-Type")) == 0 {
+			w.Header().Set("Content-Type", "application/json")
+		}
 		if mode.Load().(string) != "cacheable" {
 			w.Header().Set("Cache-Control", "no-store")
 		}
