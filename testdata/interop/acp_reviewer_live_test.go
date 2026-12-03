@@ -1,6 +1,6 @@
 // Test-only driver installed in a disposable, pinned ACP checkout by CI.
-// It uses the existing ACP handler, migration, and exact role guards; it is
-// not a deployable server or a grant issuance path.
+// It exercises the existing unmounted ACP reader and formal grant transaction
+// against disposable v20 storage; it is not a deployable issuer or server.
 package main
 
 import (
@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/avaargsh/agent-control-panel/internal/admission"
 	"github.com/avaargsh/agent-control-panel/internal/authorityhttp"
 	runpg "github.com/avaargsh/agent-control-panel/internal/runintent/postgres"
 	"github.com/jackc/pgx/v5"
@@ -37,7 +39,7 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 	dsn := required("PGTEST_DSN")
 	binary := required("GUARD_REVIEWER_TEST_BIN")
 	certDir := required("GUARD_REVIEWER_CERT_DIR")
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	admin, database := isolatedAuthorityRoleTestDatabase(t, ctx, dsn)
 	defer admin.Close(context.Background())
@@ -64,23 +66,71 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 	if err := runpg.Migrate(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
-	var passwordBytes [24]byte
-	if _, err := rand.Read(passwordBytes[:]); err != nil {
-		t.Fatal(err)
+	writerRole := role + "_writer"
+	createLogin := func(login string) string {
+		t.Helper()
+		var passwordBytes [24]byte
+		if _, err := rand.Read(passwordBytes[:]); err != nil {
+			t.Fatal(err)
+		}
+		password := fmt.Sprintf("%x", passwordBytes)
+		execSQL("CREATE ROLE " + login + " LOGIN PASSWORD '" + password + "'")
+		return password
 	}
-	password := fmt.Sprintf("%x", passwordBytes)
-	execSQL("CREATE ROLE " + role + " LOGIN PASSWORD '" + password + "'")
-	defer func() {
-		_, _ = admin.Exec(context.Background(), "DROP OWNED BY "+role)
-		if _, err := admin.Exec(context.Background(), "DROP ROLE "+role); err != nil {
+	dropLogin := func(login string) {
+		_, _ = admin.Exec(context.Background(), "DROP OWNED BY "+login)
+		if _, err := admin.Exec(context.Background(), "DROP ROLE "+login); err != nil {
 			t.Error(err)
 		}
-	}()
-	execSQL("GRANT USAGE ON SCHEMA " + schema + " TO " + role)
-	execSQL("GRANT SELECT ON " + schema + "." + strings.Join([]string{
-		"admission_tenants", "admission_projects", "admission_principals",
-		"admission_memberships", "admission_reviewer_grants",
-	}, ", "+schema+".") + " TO " + role)
+	}
+	password := createLogin(role)
+	defer dropLogin(role)
+	writerPassword := createLogin(writerRole)
+	defer dropLogin(writerRole)
+	for _, login := range []string{role, writerRole} {
+		execSQL("GRANT USAGE ON SCHEMA " + schema + " TO " + login)
+		execSQL("GRANT SELECT ON " + schema + "." + strings.Join([]string{
+			"admission_tenants", "admission_projects", "admission_principals",
+			"admission_memberships", "admission_reviewer_grants",
+		}, ", "+schema+".") + " TO " + login)
+	}
+	execSQL("GRANT INSERT ON " + schema + ".admission_reviewer_grants TO " + writerRole)
+	execSQL("GRANT UPDATE(revoked_at) ON " + schema + ".admission_reviewer_grants TO " + writerRole)
+	roleOID := func(login string) uint32 {
+		t.Helper()
+		var oid uint32
+		if err := owner.QueryRow(ctx, "SELECT oid FROM pg_catalog.pg_roles WHERE rolname=$1", login).Scan(&oid); err != nil {
+			t.Fatal(err)
+		}
+		return oid
+	}
+	writerOID := roleOID(writerRole)
+	bindings := []runpg.ReviewerTenantPolicyBinding{
+		{Login: role, RoleOID: roleOID(role), Tenant: "tenant-a"},
+		{Login: writerRole, RoleOID: writerOID, Tenant: "tenant-a", Writer: true},
+	}
+	for _, migrate := range []func(context.Context, *pgxpool.Pool, string, []runpg.ReviewerTenantPolicyBinding) error{
+		runpg.MigrateWithReviewerTenantPolicies, runpg.MigrateWithReviewerCatalogLocks,
+		runpg.MigrateWithReviewerAuditLedger, runpg.MigrateWithReviewerAuditWriter,
+	} {
+		if err := migrate(ctx, owner, schema, bindings); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := runpg.MigrateWithReviewerAuditWriter(ctx, owner, schema, bindings); err != nil {
+		t.Fatalf("re-attest v20 fixture: %v", err)
+	}
+	pin, err := reviewerAuditRuntimeFingerprint(ctx, owner, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writerConfig := cfg.Copy()
+	writerConfig.ConnConfig.User, writerConfig.ConnConfig.Password = writerRole, writerPassword
+	writer, err := pgxpool.NewWithConfig(ctx, writerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
 	readerConfig := cfg.Copy()
 	readerConfig.ConnConfig.User = role
 	readerConfig.ConnConfig.Password = password
@@ -123,6 +173,8 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 		"INSERT INTO reviewer_live.admission_projects VALUES ('tenant-a','project-1',true,'policy-1')",
 		"INSERT INTO reviewer_live.admission_principals VALUES ('tenant-a','https://id.example','alice','principal-1','reviewer-1',true)",
 		"INSERT INTO reviewer_live.admission_memberships VALUES ('tenant-a','project-1','principal-1','client-1','RUNNER',true)",
+		"INSERT INTO reviewer_live.admission_principals VALUES ('tenant-a','https://id.example','formal-issuer','formal-issuer','formal-issuer',true)",
+		"INSERT INTO reviewer_live.admission_memberships VALUES ('tenant-a','project-1','formal-issuer','formal-client','RUNNER',true)",
 	} {
 		execSQL(stmt)
 	}
@@ -143,17 +195,158 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 			t.Fatalf("external Guard phase %s failed or skipped: %v", phase, err)
 		}
 	}
+	// Actual ACP bearer introspection uses a disposable HTTPS IdP fixture;
+	// the action receipt below is injected test evidence, not a live Guard
+	// action/risk authority. No production issuer endpoint is mounted.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	const bearer = "formal-fixture-token"
+	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, secret, ok := r.BasicAuth()
+		if r.Method != http.MethodPost || r.URL.Path != "/introspect" || !ok ||
+			id != "acp-fixture" || secret != "fixture-only" || r.ParseForm() != nil ||
+			r.PostForm.Get("token_type_hint") != "access_token" {
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.PostForm.Get("token") != bearer {
+			_, _ = fmt.Fprint(w, `{"active":false}`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"active":true,"iss":"https://id.example","aud":"acp-control-plane","sub":"formal-issuer","client_id":"formal-client","scope":%q,"token_type":"Bearer","exp":%d}`,
+			admission.ReviewerGrantManageScope, now.Add(10*time.Minute).Unix())
+	}))
+	defer idp.Close()
+	auth, err := admission.NewIntrospector(admission.IntrospectionConfig{
+		Endpoint: idp.URL + "/introspect", Issuer: "https://id.example", Audience: "acp-control-plane",
+		ClientID: "acp-fixture", ClientSecret: "fixture-only", HTTPClient: idp.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := admission.ReviewerGrantIntent{
+		TenantID: "tenant-a", ProjectID: "project-1", PrincipalID: "principal-1", ClientID: "client-1",
+		OperationID: "11111111-1111-4111-8111-111111111111", ActionHash: strings.Repeat("a", 64),
+		Permission: "approval.decide", PolicyRevision: "policy-1", Command: "issue", ExpiresAt: now.Add(5 * time.Minute),
+	}
+	revoke := issue
+	revoke.Command, revoke.ExpiresAt = "revoke", time.Time{}
+	entries := []admission.ReviewerIssuerEntry{
+		{Issuer: "https://id.example", Subject: "formal-issuer", ClientID: "formal-client", PrincipalID: "formal-issuer", Intent: issue},
+		{Issuer: "https://id.example", Subject: "formal-issuer", ClientID: "formal-client", PrincipalID: "formal-issuer", Intent: revoke},
+	}
+	newPolicy := func(pool *pgxpool.Pool) *admission.ReviewerIssuerPolicy {
+		t.Helper()
+		policy, err := admission.NewReviewerIssuerPolicy(auth, runpg.New(pool), now.Add(20*time.Minute), entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return policy
+	}
+	policy := newPolicy(writer)
+	authority := func(_ context.Context, _ pgx.Tx, req admission.ReviewerActionEvidenceRequest) (admission.ReviewerActionEvidenceReceipt, error) {
+		return admission.ReviewerActionEvidenceReceipt{Request: req, SourceDigest: strings.Repeat("b", 64), ExpiresAt: time.Now().UTC().Add(time.Minute)}, nil
+	}
+	const issueID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+	const revokeID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+	lostACK := errors.New("simulated lost COMMIT acknowledgement")
+	apply := func(token string, q admission.ReviewerGrantIntent, request string, commit, loseACK bool) (reviewerFormalGrantReceipt, error) {
+		tx, err := writer.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+		if err != nil {
+			return reviewerFormalGrantReceipt{}, err
+		}
+		defer tx.Rollback(context.Background())
+		receipt, err := applyReviewerFormalGrantTransaction(ctx, tx, schema, writerRole, writerOID, pin, policy, token, request, q, authority)
+		if err != nil || !commit {
+			return receipt, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return reviewerFormalGrantReceipt{}, err
+		}
+		if loseACK {
+			return reviewerFormalGrantReceipt{}, lostACK
+		}
+		return receipt, nil
+	}
+	counts := func(grants, audits int) {
+		t.Helper()
+		var g, a int
+		if err := owner.QueryRow(ctx, "SELECT (SELECT count(*) FROM admission_reviewer_grants),(SELECT count(*) FROM reviewer_grant_audit)").Scan(&g, &a); err != nil || g != grants || a != audits {
+			t.Fatalf("grant/audit counts %d/%d want %d/%d: %v", g, a, grants, audits, err)
+		}
+	}
 	verify("absent")
-	execSQL("INSERT INTO reviewer_live.admission_reviewer_grants VALUES ('tenant-a','project-1','principal-1','client-1',$1::uuid,$2,'approval.decide','policy-1',clock_timestamp()+interval '5 minutes',NULL)",
-		"11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64))
+	if _, err := apply("inactive-token", issue, issueID, true, false); !errors.Is(err, admission.ErrUnauthenticated) {
+		t.Fatalf("inactive issuer not rejected: %v", err)
+	}
+	counts(0, 0)
+	if r, err := apply(bearer, issue, issueID, false, false); err != nil || !r.Changed || r.Historical {
+		t.Fatalf("transaction-local issue: %+v %v", r, err)
+	}
+	counts(0, 0)
+	verify("absent")
+	t.Log("ACP_FORMAL_REVIEWER_ROLLBACK_PASS grants=0 audits=0")
+	if _, err := apply(bearer, issue, issueID, true, true); !errors.Is(err, lostACK) {
+		t.Fatalf("expected simulated lost COMMIT acknowledgement: %v", err)
+	}
+	counts(1, 1)
+	// Reconnect with a new pool, fresh authenticated preflight and the stable
+	// request ID. Recover only the durable receipt, not current permission.
+	recovery, err := pgxpool.NewWithConfig(ctx, writerConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovery.Close()
+	recoveryTx, err := recovery.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recoveryTx.Rollback(context.Background())
+	proof, err := newPolicy(recovery).PreflightEvidenceInTransaction(ctx, recoveryTx, schema, bearer, issueID, issue, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := recoverReviewerGrantCommit(ctx, recoveryTx, schema, proof, issueID, issue)
+	if err != nil || !first.Historical || !first.Changed || !reviewerMutationDigest.MatchString(first.AuthorityDigest) {
+		t.Fatalf("recover durable issue: %+v %v", first, err)
+	}
+	if err := recoveryTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := apply(bearer, issue, issueID, true, false)
+	if err != nil || retry != first {
+		t.Fatalf("issue replay changed receipt: %+v %v", retry, err)
+	}
+	counts(1, 1)
+	t.Log("ACP_FORMAL_REVIEWER_RECOVERY_PASS grants=1 audits=1")
 	verify("active")
 	execSQL("GRANT UPDATE(revoked_at) ON reviewer_live.admission_reviewer_grants TO " + role)
 	verify("acl_drift")
 	execSQL("REVOKE UPDATE(revoked_at) ON reviewer_live.admission_reviewer_grants FROM " + role)
 	verify("restored")
-	// Revocation is committed by the test owner, not the read-only peer.
-	execSQL("UPDATE reviewer_live.admission_reviewer_grants SET revoked_at=clock_timestamp()")
+	terminal, err := apply(bearer, revoke, revokeID, true, false)
+	if err != nil || !terminal.Changed || terminal.Historical || terminal.RevokedAt.IsZero() {
+		t.Fatalf("formal revoke: %+v %v", terminal, err)
+	}
+	counts(1, 2)
 	verify("revoked")
+	retry, err = apply(bearer, revoke, revokeID, true, false)
+	if err != nil || !retry.Historical || retry.Changed != terminal.Changed ||
+		retry.RequestDigest != terminal.RequestDigest || retry.AuthorityDigest != terminal.AuthorityDigest ||
+		!retry.RevokedAt.Equal(terminal.RevokedAt) {
+		t.Fatalf("revoke replay changed receipt: %+v %v", retry, err)
+	}
+	retry, err = apply(bearer, issue, issueID, true, false)
+	if err != nil || retry != first {
+		t.Fatalf("historical issue after revoke: %+v %v", retry, err)
+	}
+	counts(1, 2)
+	verify("revoked")
+	var exactAudits int
+	if err := owner.QueryRow(ctx, "SELECT count(*) FROM reviewer_grant_audit WHERE issuer_principal='formal-issuer' AND changed AND ((request_id=$1::uuid AND command='issue' AND request_digest=$2 AND authority_digest=$3 AND revoked_at IS NULL) OR (request_id=$4::uuid AND command='revoke' AND request_digest=$5 AND authority_digest=$6 AND revoked_at=$7))",
+		issueID, first.RequestDigest, first.AuthorityDigest, revokeID, terminal.RequestDigest, terminal.AuthorityDigest, terminal.RevokedAt).Scan(&exactAudits); err != nil || exactAudits != 2 {
+		t.Fatalf("exact durable audit receipts: %d %v", exactAudits, err)
+	}
 	var count int
 	var revoked bool
 	if err := admin.QueryRow(ctx, "SELECT count(*), bool_and(revoked_at IS NOT NULL) FROM reviewer_live.admission_reviewer_grants").Scan(&count, &revoked); err != nil || count != 1 || !revoked {
@@ -165,5 +358,5 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 		t.Fatalf("terminal grant resurrection not denied: %v", err)
 	}
 	verify("revoked")
-	t.Log("ACP_GUARD_REVIEWER_INTEROP_PASS terminal_grants=1 production=false")
+	t.Log("ACP_GUARD_REVIEWER_INTEROP_PASS terminal_grants=1 audits=2 production=false")
 }

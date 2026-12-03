@@ -216,5 +216,7 @@ jobs:
           for phase in absent active acl_drift restored revoked; do
             grep -F "GUARD_LIVE_REVIEWER_PASS phase=$phase" "$RUNNER_TEMP/reviewer-live.log"
           done
-          grep -F 'ACP_GUARD_REVIEWER_INTEROP_PASS terminal_grants=1 production=false' "$RUNNER_TEMP/reviewer-live.log"
+          grep -F 'ACP_FORMAL_REVIEWER_ROLLBACK_PASS grants=0 audits=0' "$RUNNER_TEMP/reviewer-live.log"
+          grep -F 'ACP_FORMAL_REVIEWER_RECOVERY_PASS grants=1 audits=1' "$RUNNER_TEMP/reviewer-live.log"
+          grep -F 'ACP_GUARD_REVIEWER_INTEROP_PASS terminal_grants=1 audits=2 production=false' "$RUNNER_TEMP/reviewer-live.log"
           grep -F -- '--- PASS: TestExternalGuardReviewerPermissionLive' "$RUNNER_TEMP/reviewer-live.log"
