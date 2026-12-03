@@ -82,7 +82,7 @@ func TestApprovalLedgerRoleConformance(t *testing.T) {
 			{"public column read", "GRANT SELECT (snapshot) ON " + table + " TO PUBLIC", "REVOKE SELECT (snapshot) ON " + table + " FROM PUBLIC"},
 			{"public schema usage", "GRANT USAGE ON SCHEMA " + schema + " TO PUBLIC", "REVOKE USAGE ON SCHEMA " + schema + " FROM PUBLIC"},
 			{"writer schema create", "GRANT CREATE ON SCHEMA " + schema + " TO " + writer, "REVOKE CREATE ON SCHEMA " + schema + " FROM " + writer},
-			{"reader inherits writer", "GRANT " + writer+" TO " + reader, "REVOKE " + writer+" FROM " + reader},
+			{"reader inherits writer", "GRANT " + writer + " TO " + reader, "REVOKE " + writer + " FROM " + reader},
 			{"writer trigger privilege", "GRANT TRIGGER ON " + table + " TO " + writer, "REVOKE TRIGGER ON " + table + " FROM " + writer},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
