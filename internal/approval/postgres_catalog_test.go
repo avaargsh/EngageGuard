@@ -2,6 +2,7 @@ package approval
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -42,6 +43,8 @@ func TestApprovalAdapterRejectsCatalogDrift(t *testing.T) {
 		{"incorrect partial unique predicate", "DROP INDEX __SCHEMA__.guard_approval_operation_once; CREATE UNIQUE INDEX guard_approval_operation_once ON __SCHEMA__.guard_approval_events (tenant_id,operation_id) WHERE revision=2"},
 		{"replaced trigger function", "CREATE OR REPLACE FUNCTION __SCHEMA__.guard_approval_validate_append() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$ BEGIN RETURN NEW; END; $$"},
 		{"wrong trigger event", "DROP TRIGGER guard_approval_validate_append ON __SCHEMA__.guard_approval_events; CREATE TRIGGER guard_approval_validate_append BEFORE UPDATE ON __SCHEMA__.guard_approval_events FOR EACH ROW EXECUTE FUNCTION __SCHEMA__.guard_approval_validate_append()"},
+		{"origin-only append trigger", "ALTER TABLE __SCHEMA__.guard_approval_events ENABLE TRIGGER guard_approval_validate_append"},
+		{"removed primary key", "ALTER TABLE __SCHEMA__.guard_approval_events DROP CONSTRAINT guard_approval_events_pkey"},
 		{"unlogged event table", "ALTER TABLE __SCHEMA__.guard_approval_events SET UNLOGGED"},
 	}
 	for i, tc := range cases {
@@ -79,12 +82,12 @@ func TestApprovalAdapterRejectsCatalogDrift(t *testing.T) {
 			exec(tc.ddl)
 			// Reads must fail closed as well: a historical APPROVED result
 			// from a drifted relation must not be trusted by future callers.
-			if _, err := adapter.Get(ctx, b, first.ID); err == nil {
-				t.Error("catalog drift accepted by Get")
+			if _, err := adapter.Get(ctx, b, first.ID); !errors.Is(err, ErrApprovalCatalogDrift) {
+				t.Errorf("Get must reject catalog drift: %v", err)
 			}
 			b.OperationID = "op2"
-			if _, err := adapter.Create(ctx, b, "approval2", "requester", expiry); err == nil {
-				t.Error("catalog drift accepted by Create")
+			if _, err := adapter.Create(ctx, b, "approval2", "requester", expiry); !errors.Is(err, ErrApprovalCatalogDrift) {
+				t.Errorf("Create must reject catalog drift: %v", err)
 			}
 			var n int
 			if err := db.QueryRowContext(ctx, "SELECT count(*) FROM "+q+".guard_approval_events").Scan(&n); err != nil || n != 1 {

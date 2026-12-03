@@ -15,8 +15,9 @@ import (
 var schemaName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
 type Postgres struct {
-	db    *sql.DB
-	table string
+	db     *sql.DB
+	schema string
+	table  string
 }
 
 // NewPostgres is an isolated adapter candidate. Production admission must
@@ -25,7 +26,7 @@ func NewPostgres(db *sql.DB, schema string) (*Postgres, error) {
 	if db == nil || !schemaName.MatchString(schema) || strings.HasPrefix(schema, "pg_") || schema == "information_schema" {
 		return nil, ErrInvalid
 	}
-	return &Postgres{db: db, table: `"` + schema + `".guard_approval_events`}, nil
+	return &Postgres{db: db, schema: schema, table: `"` + schema + `".guard_approval_events`}, nil
 }
 func (p *Postgres) Ledger() *Ledger { return &Ledger{backend: p} }
 
@@ -51,6 +52,9 @@ func (p *Postgres) transact(ctx context.Context, b Binding, id string, fn func(l
 	}
 	key := "guard-approval:" + strconv.Itoa(len(b.TenantID)) + ":" + b.TenantID + ":" + id
 	if _, err = tx.ExecContext(ctx, `SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1,0))`, key); err != nil {
+		return Record{}, err
+	}
+	if err = verifyApprovalCatalog(ctx, tx, p.schema, p.table); err != nil {
 		return Record{}, err
 	}
 	r, err := fn(&pgApprovalTx{tx: tx, ctx: ctx, table: p.table, b: b, id: id})

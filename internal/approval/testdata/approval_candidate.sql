@@ -126,3 +126,5 @@ END;
 $$;
 CREATE TRIGGER guard_approval_validate_append BEFORE INSERT ON __SCHEMA__.guard_approval_events
 FOR EACH ROW EXECUTE FUNCTION __SCHEMA__.guard_approval_validate_append();
+ALTER TABLE __SCHEMA__.guard_approval_events ENABLE ALWAYS TRIGGER guard_approval_validate_append;
+ALTER TABLE __SCHEMA__.guard_approval_events ENABLE ALWAYS TRIGGER guard_approval_no_rewrite;
