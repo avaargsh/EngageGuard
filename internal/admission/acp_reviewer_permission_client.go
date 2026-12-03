@@ -24,87 +24,9 @@ const acpReviewerPermissionPath = "/internal/v1/guard-reviewer-permissions:verif
 const maxACPReviewerPermissionResponse = 4096
 
 var (
-	acpReviewerActorID     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}package admission
-
-import (
-	"bytes"
-	"context"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"io"
-	"mime"
-	"net/http"
-	"net/url"
-	"regexp"
-	"strings"
-	"time"
-	"unicode/utf8"
-)
-
-const acpReviewerPermissionSchema = "acp.guard-reviewer-permission.v1"
-const acpReviewerPermissionPath = "/internal/v1/guard-reviewer-permissions:verify"
-const maxACPReviewerPermissionResponse = 4096
-
-var (
-)
-	acpReviewerOperationID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}package admission
-
-import (
-	"bytes"
-	"context"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"io"
-	"mime"
-	"net/http"
-	"net/url"
-	"regexp"
-	"strings"
-	"time"
-	"unicode/utf8"
-)
-
-const acpReviewerPermissionSchema = "acp.guard-reviewer-permission.v1"
-const acpReviewerPermissionPath = "/internal/v1/guard-reviewer-permissions:verify"
-const maxACPReviewerPermissionResponse = 4096
-
-var (
-)
-	acpReviewerActionHash  = regexp.MustCompile(`^[0-9a-f]{64}package admission
-
-import (
-	"bytes"
-	"context"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"io"
-	"mime"
-	"net/http"
-	"net/url"
-	"regexp"
-	"strings"
-	"time"
-	"unicode/utf8"
-)
-
-const acpReviewerPermissionSchema = "acp.guard-reviewer-permission.v1"
-const acpReviewerPermissionPath = "/internal/v1/guard-reviewer-permissions:verify"
-const maxACPReviewerPermissionResponse = 4096
-
-var (
-)
+	acpReviewerActorID = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+	acpReviewerOperationID = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+	acpReviewerActionHash = regexp.MustCompile("^[0-9a-f]{64}$")
 )
 
 type acpReviewerPermissionRequest struct {
@@ -232,7 +154,7 @@ func (c *ACPReviewerPermissionClient) VerifyReviewerPermission(
 	}
 	requestPayload := acpReviewerPermissionRequest{
 		SchemaVersion: acpReviewerPermissionSchema,
-		ActorID:       actorID, OperationID: operationID, ActionHash: actionHash,
+		ActorID: actorID, OperationID: operationID, ActionHash: actionHash,
 		Permission: permission, Challenge: hex.EncodeToString(nonce[:]),
 	}
 	raw, err := json.Marshal(requestPayload)
