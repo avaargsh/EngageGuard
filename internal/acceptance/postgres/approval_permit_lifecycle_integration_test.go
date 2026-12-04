@@ -16,38 +16,14 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-// Test-only composition: non-approval authorities are deliberately fixtures.
-// No production issuer, role, provider or dispatch route is registered here.
-type approvalBoundTestAuthority struct {
-	source    issuer.Authority
-	approvals *approval.Postgres
+// Risk is still a test-only source. Production must independently authenticate
+// an actual risk authority and supply its current policy-bound decision.
+type lifecycleRiskSource struct {
+	evidence issuer.RiskEvidence
 }
 
-func (a approvalBoundTestAuthority) VerifyIssue(ctx context.Context, resolved action.ActionRequest) (issuer.Authorization, error) {
-	auth, err := a.source.VerifyIssue(ctx, resolved)
-	if err != nil {
-		return issuer.Authorization{}, err
-	}
-	hash, err := action.ActionHash(resolved)
-	if err != nil {
-		return issuer.Authorization{}, issuer.ErrDenied
-	}
-	binding := approval.Binding{
-		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
-		ActionHash: hash, PolicyVersion: resolved.PolicyVersion,
-	}
-	record, err := a.approvals.GetEffectiveApproved(ctx, binding, auth.ApprovalRef)
-	if errors.Is(err, approval.ErrInactive) || errors.Is(err, approval.ErrNotFound) || errors.Is(err, approval.ErrInvalid) {
-		return issuer.Authorization{}, issuer.ErrDenied
-	}
-	if err != nil {
-		return issuer.Authorization{}, issuer.ErrUnavailable
-	}
-	// The Permit lifetime cannot exceed the approval's immutable expiry.
-	if record.ExpiresAt.Before(auth.ValidUntil) {
-		auth.ValidUntil = record.ExpiresAt
-	}
-	return auth, nil
+func (s *lifecycleRiskSource) ReadCurrentRisk(_ context.Context, _ issuer.ReviewBinding, _ string) (issuer.RiskEvidence, error) {
+	return s.evidence, nil
 }
 
 // The independent live authorities remain fixtures. The second read hook
@@ -91,11 +67,23 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			risk := &lifecycleRiskSource{evidence: issuer.RiskEvidence{
+				Binding: issuer.ReviewBinding{
+					TenantID: resolved.TenantID, OperationID: resolved.OperationID,
+					ActionHash: fixture.result.ActionHash, PolicyVersion: resolved.PolicyVersion,
+				},
+				Revision: fixture.result.RiskRevision, Status: issuer.RiskAllowed,
+				ValidUntil: fixture.result.ValidUntil,
+			}}
+			authority, err := issuer.NewReviewBoundAuthority(fixture, reader, risk, time.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
 			service, err := issuer.New(issuer.Config{
 				IssuerIdentity: "spiffe://platform.example/ns/guard/sa/issuer",
 				MaxTTL:         5 * time.Minute,
 				Now:            time.Now,
-			}, approvalBoundTestAuthority{source: fixture, approvals: reader}, ledger)
+			}, authority, ledger)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -152,6 +140,18 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Run("risk_denied_before_issue", func(t *testing.T) {
+				risk.evidence.Status = "DENY"
+				defer func() { risk.evidence.Status = issuer.RiskAllowed }()
+				p, err := service.Issue(ctx, resolved)
+				if !errors.Is(err, issuer.ErrDenied) || p != (issuer.ScopedPermit{}) {
+					t.Fatalf("denied risk issued Permit: %+v %v", p, err)
+				}
+			})
+			if t.Failed() {
+				return
+			}
+			assertCounts(0, 0, 0, 2)
 			permit, err := service.Issue(ctx, resolved)
 			if err != nil {
 				t.Fatal(err)
