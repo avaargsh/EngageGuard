@@ -26,8 +26,8 @@ import (
 )
 
 const (
-	approvalDecisionCLIPath = "/internal/v1/approvals:decide"
-	approvalDecisionReviewer = "spiffe://review.example/reviewer/alice"
+	approvalDecisionCLIPath         = "/internal/v1/approvals:decide"
+	approvalDecisionReviewer        = "spiffe://review.example/reviewer/alice"
 	approvalDecisionUnknownReviewer = "spiffe://review.example/reviewer/bob"
 )
 
