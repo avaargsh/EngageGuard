@@ -47,7 +47,7 @@ func (s *Store) InspectPreEffectLedger(
 		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
 		ActionHash: hash, ToolBindingDigest: resolved.ToolBindingDigest,
 		Audience: resolved.Audience, PolicyVersion: resolved.PolicyVersion,
-	})
+	}, false)
 }
 
 // InspectResolvedPreEffectLedger rechecks the exact ActionRequest v1 claim
@@ -55,6 +55,12 @@ func (s *Store) InspectPreEffectLedger(
 // evidence. It is a necessary local observation, never a dispatch grant.
 func (s *Store) InspectResolvedPreEffectLedger(
 	ctx context.Context, permitID, attemptID string, resolved action.ActionRequest,
+) error {
+	return s.inspectResolvedPreEffectLedger(ctx, permitID, attemptID, resolved, false)
+}
+
+func (s *Store) inspectResolvedPreEffectLedger(
+	ctx context.Context, permitID, attemptID string, resolved action.ActionRequest, requireApproval bool,
 ) error {
 	if s == nil || s.db == nil || ctx == nil {
 		return ErrPreEffectUnavailable
@@ -73,11 +79,11 @@ func (s *Store) InspectResolvedPreEffectLedger(
 		ActionHash:               hash, ToolBindingDigest: resolved.ToolBindingDigest,
 		Audience: resolved.Audience, PolicyVersion: resolved.PolicyVersion,
 		RequireActionRequestV1: true,
-	})
+	}, requireApproval)
 }
 
 func (s *Store) inspectPreEffectLedger(
-	ctx context.Context, permitID, attemptID string, binding permitClaimBinding,
+	ctx context.Context, permitID, attemptID string, binding permitClaimBinding, requireApproval bool,
 ) error {
 	if !validDispatchUUID(permitID) || !validDispatchUUID(attemptID) ||
 		!validDispatchUUID(binding.OperationID) ||
@@ -124,6 +130,17 @@ func (s *Store) inspectPreEffectLedger(
 			binding.CapabilityVersion, binding.CapabilityContractSHA256, binding.ResourceRef)
 	}
 
+	approvalClause := ""
+	if requireApproval {
+		if !binding.RequireActionRequestV1 {
+			return ErrPreEffectBlocked
+		}
+		approvalClause, err = s.approvalPreEffectClause(ctx, tx)
+		if err != nil {
+			return err
+		}
+	}
+
 	var complete bool
 	err = tx.QueryRowContext(ctx, `
 		WITH sampled AS MATERIALIZED (SELECT clock_timestamp() AS at)
@@ -158,7 +175,7 @@ func (s *Store) inspectPreEffectLedger(
 				    AND a.action_hash=p.action_hash
 				    AND a.event_type='guard.operation.dispatching.v1'
 			  )
-		`+authorityClause+`
+		`+authorityClause+approvalClause+`
 		)
 	`, args...).
 		Scan(&complete)
