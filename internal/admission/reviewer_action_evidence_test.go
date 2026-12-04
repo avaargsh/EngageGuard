@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -211,4 +212,138 @@ func TestReviewerActionEvidenceHandlerRejectsMissingTLSState(t *testing.T) {
 	if res.Code != http.StatusUnauthorized {
 		t.Fatalf("request without verified TLS was accepted: %d", res.Code)
 	}
+}
+
+
+func TestReviewerActionEvidenceMTLSServerUsesDedicatedTLS13AndPinnedACPIdentity(t *testing.T) {
+	request, accepted, resolved := reviewerActionEvidenceFixture(t)
+	resolver, err := NewReviewerActionEvidenceResolver(accepted, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewReviewerActionEvidenceHandler(resolver, reviewerEvidenceTestPeer, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCA, serverKey, serverRoots := newTestTransportCA(t)
+	serverCert := newTestTLSLeaf(t, serverCA, serverKey, false, "")
+	clientCA, clientCAKey, clientRoots := newTestTransportCA(t)
+	goodClient := newTestTLSLeaf(t, clientCA, clientCAKey, true, reviewerEvidenceTestPeer)
+	wrongClient := newTestTLSLeaf(t, clientCA, clientCAKey, true, "spiffe://reviewer.test/ns/acp/sa/other")
+
+	server, err := NewReviewerActionEvidenceMTLSServer("127.0.0.1:0", handler, serverCert, clientRoots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.TLSConfig.MinVersion != tls.VersionTLS13 || server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Fatal("reviewer evidence listener does not require TLS 1.3 client certificates")
+	}
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.ServeTLS(listener, "", "") }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = server.Shutdown(ctx)
+	})
+
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(cert []tls.Certificate, maxVersion uint16) (*http.Response, error) {
+		t.Helper()
+		client := &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{
+				RootCAs: serverRoots, Certificates: cert,
+				MinVersion: tls.VersionTLS13, MaxVersion: maxVersion,
+			}},
+		}
+		req, err := http.NewRequest(http.MethodPost, "https://"+listener.Addr().String()+ReviewerActionEvidencePath, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return client.Do(req)
+	}
+
+	response, err := call([]tls.Certificate{goodClient}, 0)
+	if err != nil {
+		t.Fatalf("valid ACP mTLS client rejected: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("valid ACP mTLS request rejected: status=%d", response.StatusCode)
+	}
+	var receipt ReviewerActionEvidenceReceipt
+	if err := json.NewDecoder(response.Body).Decode(&receipt); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Status != "VERIFIED" || receipt.Request != request || receipt.SourceDigest == "" {
+		t.Fatalf("invalid Guard evidence receipt: %+v", receipt)
+	}
+
+	response, err = call([]tls.Certificate{wrongClient}, 0)
+	if err != nil {
+		t.Fatalf("trusted but unpinned ACP SPIFFE should reach handler: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unbound ACP SPIFFE identity accepted: status=%d", response.StatusCode)
+	}
+
+	response, err = call(nil, 0)
+	if err == nil {
+		_ = response.Body.Close()
+		t.Fatal("reviewer evidence listener accepted a client without a certificate")
+	}
+	response, err = call([]tls.Certificate{goodClient}, tls.VersionTLS12)
+	if err == nil {
+		_ = response.Body.Close()
+		t.Fatal("reviewer evidence listener negotiated TLS 1.2")
+	}
+}
+
+func TestReviewerActionEvidenceMTLSServerRejectsIncompleteTrustConfiguration(t *testing.T) {
+	request, accepted, resolved := reviewerActionEvidenceFixture(t)
+	resolver, err := NewReviewerActionEvidenceResolver(accepted, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewReviewerActionEvidenceHandler(resolver, reviewerEvidenceTestPeer, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCA, serverKey, _ := newTestTransportCA(t)
+	serverCert := newTestTLSLeaf(t, serverCA, serverKey, false, "")
+	clientCA, _, clientRoots := newTestTransportCA(t)
+	_ = request
+	for _, tc := range []struct {
+		name string
+		addr string
+		h    http.Handler
+		cert tls.Certificate
+		cas  *x509.CertPool
+	}{
+		{"missing address", "", handler, serverCert, clientRoots},
+		{"missing handler", "127.0.0.1:0", nil, serverCert, clientRoots},
+		{"missing server cert", "127.0.0.1:0", handler, tls.Certificate{}, clientRoots},
+		{"missing client CA", "127.0.0.1:0", handler, serverCert, nil},
+		{"empty client CA", "127.0.0.1:0", handler, serverCert, x509.NewCertPool()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if server, err := NewReviewerActionEvidenceMTLSServer(tc.addr, tc.h, tc.cert, tc.cas); err == nil {
+				_ = server.Close()
+				t.Fatal("accepted incomplete reviewer evidence mTLS configuration")
+			}
+		})
+	}
+	if server, err := NewReviewerActionEvidenceMTLSServer("127.0.0.1:0", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), serverCert, clientRoots); err == nil {
+		_ = server.Close()
+		t.Fatal("accepted an arbitrary handler as the reviewer action evidence authority")
+	}
+	_ = clientCA
 }
