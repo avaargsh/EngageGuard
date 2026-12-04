@@ -150,7 +150,10 @@ func (r *ReviewerActionEvidenceResolver) ResolveReviewerActionEvidence(ctx conte
 	if err != nil {
 		return zero, err
 	}
-	if firstHash != secondHash || ctx.Err() != nil {
+	if ctx.Err() != nil {
+		return zero, ErrReviewerActionEvidenceUnavailable
+	}
+	if firstHash != secondHash {
 		return zero, ErrReviewerActionEvidenceDenied
 	}
 
