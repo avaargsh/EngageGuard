@@ -270,6 +270,7 @@ func TestReadAndRevokeAreTenantAndRevisionBound(t *testing.T) {
 
 func tlsIdentityRequest(method, path, identity string, body []byte) *http.Request {
 	request := httptest.NewRequest(method, path, strings.NewReader(string(body)))
+	request.Header.Set("Content-Type", "application/json")
 	uri, _ := url.Parse(identity)
 	peer := &x509.Certificate{URIs: []*url.URL{uri}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 	request.TLS = &tls.ConnectionState{
