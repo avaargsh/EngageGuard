@@ -9,6 +9,7 @@ import (
 
 	"github.com/avaargsh/EngageGuard/internal/action"
 	"github.com/avaargsh/EngageGuard/internal/approval"
+	"github.com/avaargsh/EngageGuard/internal/executorpep"
 	"github.com/avaargsh/EngageGuard/internal/issuer"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -46,6 +47,21 @@ func (a approvalBoundTestAuthority) VerifyIssue(ctx context.Context, resolved ac
 		auth.ValidUntil = record.ExpiresAt
 	}
 	return auth, nil
+}
+
+// The independent live authorities remain fixtures. The second read hook
+// commits a real approval revocation between the two gate observations.
+type approvalGateTestAuthority struct {
+	calls    int
+	onSecond func() error
+}
+
+func (a *approvalGateTestAuthority) VerifyResolvedCurrent(_ context.Context, _, _, _ string, _ action.ActionRequest) error {
+	a.calls++
+	if a.calls == 2 && a.onSecond != nil {
+		return a.onSecond()
+	}
+	return nil
 }
 
 func TestApprovalBoundPermitLifecycle(t *testing.T) {
@@ -161,13 +177,41 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 				t.Fatalf("active approval-bound preflight: %v", err)
 			}
 			assertCounts(1, 1, 1, 2)
+			root, peer := signedExecutorTestPeer(t)
+			live := &approvalGateTestAuthority{}
+			gate, err := executorpep.NewResolvedGate(executorpep.Binding{
+				ExecutorSPIFFEID: "spiffe://platform.example/ns/sandbox/sa/executor",
+				TenantID: resolved.TenantID, Audience: resolved.Audience, ClientRoot: root,
+			}, strict, live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := gate.Check(ctx, peer, permit.PermitID, intent.AttemptID, resolved); err != nil || live.calls != 2 {
+				t.Fatalf("active approval gate: %v, live observations=%d", err, live.calls)
+			}
 
 			if phase == "revoked" {
-				if _, err := writer.Ledger().Revoke(ctx, approval.Revocation{
-					ID: "revoke-1", ApprovalID: id, Binding: binding, Actor: "security-reviewer",
-				}, approved.Revision); err != nil {
-					t.Fatal(err)
+				t.Run("gate_revocation_between_reads", func(t *testing.T) {
+					live.calls = 0
+					live.onSecond = func() error {
+						_, err := writer.Ledger().Revoke(ctx, approval.Revocation{
+							ID: "revoke-1", ApprovalID: id, Binding: binding, Actor: "security-reviewer",
+						}, approved.Revision)
+						return err
+					}
+					if err := gate.Check(ctx, peer, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, executorpep.ErrBlocked) || !errors.Is(err, ErrPreEffectBlocked) || live.calls != 2 {
+						t.Fatalf("revoked between live/ledger pairs: %v, live observations=%d", err, live.calls)
+					}
+					live.onSecond = nil
+					var revoked bool
+					if err := db.QueryRowContext(ctx, "SELECT revoked_at IS NOT NULL FROM guard_permits WHERE permit_id=$1::uuid", permit.PermitID).Scan(&revoked); err != nil || revoked {
+						t.Fatalf("gate mutated Permit: %t %v", revoked, err)
+					}
+				})
+				if t.Failed() {
+					return
 				}
+				assertCounts(1, 1, 1, 3)
 				assertDenied()
 				// A committed approval revocation must block the strict reader
 				// even before any separate Permit revocation is recorded.
@@ -196,6 +240,10 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 			}
 			if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, ErrPreEffectBlocked) {
 				t.Fatalf("inactive approval-bound preflight: %v", err)
+			}
+			live.calls = 0
+			if err := gate.Check(ctx, peer, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, executorpep.ErrBlocked) || live.calls != 1 {
+				t.Fatalf("inactive approval passed first gate observation: %v, live observations=%d", err, live.calls)
 			}
 			if got, err := reader.GetEffectiveApproved(ctx, binding, id); !errors.Is(err, approval.ErrInactive) || got != (approval.Record{}) {
 				t.Fatalf("inactive approval remained effective: %+v %v", got, err)
