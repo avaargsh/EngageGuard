@@ -57,9 +57,15 @@ func (a *ReviewBoundAuthority) VerifyIssue(ctx context.Context, resolved action.
 		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
 		ActionHash: hash, PolicyVersion: resolved.PolicyVersion,
 	}
-	baseInput := resolved
-	baseInput.Arguments = bytes.Clone(resolved.Arguments)
-	auth, err := a.base.VerifyIssue(ctx, baseInput)
+	readBase := func() (Authorization, error) {
+		if ctx.Err() != nil {
+			return zero, ErrUnavailable
+		}
+		baseInput := resolved
+		baseInput.Arguments = bytes.Clone(resolved.Arguments)
+		return a.base.VerifyIssue(ctx, baseInput)
+	}
+	auth, err := readBase()
 	if err != nil {
 		return zero, err
 	}
@@ -110,6 +116,26 @@ func (a *ReviewBoundAuthority) VerifyIssue(ctx context.Context, resolved action.
 	firstApproval, firstRisk, _, firstNow, err := read()
 	if err != nil {
 		return zero, err
+	}
+	// Re-read the underlying Run/Decision/capability authority between review
+	// observations. A changed Attempt, Turn, policy, or evidence selector
+	// must not be hidden by stable approval and risk receipts.
+	postflight, err := readBase()
+	if ctx.Err() != nil {
+		return zero, ErrUnavailable
+	}
+	if err != nil {
+		return zero, err
+	}
+	// A refreshed source can shorten the deadline but cannot extend the
+	// original authority window. Compare all non-time fields exactly.
+	firstIdentity, currentIdentity := auth, postflight
+	firstIdentity.ValidUntil, currentIdentity.ValidUntil = time.Time{}, time.Time{}
+	if firstIdentity != currentIdentity || !postflight.ValidUntil.After(firstNow) {
+		return zero, ErrDenied
+	}
+	if postflight.ValidUntil.Before(auth.ValidUntil) {
+		auth.ValidUntil = postflight.ValidUntil
 	}
 	currentApproval, currentRisk, summary, now, err := read()
 	if err != nil {
