@@ -3,9 +3,9 @@ package admission
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	ReviewerActionEvidenceSchema = "guard.reviewer-action-evidence.v1"
-	ReviewerActionEvidencePath   = "/internal/v1/reviewer-action-evidence:verify"
+	ReviewerActionEvidenceSchema  = "guard.reviewer-action-evidence.v1"
+	ReviewerActionEvidencePath    = "/internal/v1/reviewer-action-evidence:verify"
 	maxReviewerActionEvidenceBody = 8 * 1024
 	reviewerActionEvidenceTTL     = 45 * time.Second
 )
@@ -32,9 +32,9 @@ var (
 	ErrReviewerActionEvidenceDenied      = errors.New("reviewer action evidence denied")
 	ErrReviewerActionEvidenceUnavailable = errors.New("reviewer action evidence authority unavailable")
 
-	reviewerEvidenceUUID     = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	reviewerEvidenceUUID      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	reviewerEvidenceChallenge = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	reviewerEvidenceSHA256   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	reviewerEvidenceSHA256    = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 type ReviewerActionEvidenceIntent struct {
@@ -368,4 +368,3 @@ func reviewerActionEvidencePeerVerified(state *tls.ConnectionState, expected str
 	}
 	return verified
 }
-
