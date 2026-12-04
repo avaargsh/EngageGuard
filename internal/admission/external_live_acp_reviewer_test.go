@@ -17,12 +17,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/acceptance/postgres"
 	"github.com/avaargsh/EngageGuard/internal/action"
 	"github.com/avaargsh/EngageGuard/internal/approval"
+	"github.com/avaargsh/EngageGuard/internal/executorpep"
 	"github.com/avaargsh/EngageGuard/internal/issuer"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -349,6 +351,70 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 	if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); err != nil {
 		t.Fatalf("approved operation pre-effect inspection: %v", err)
 	}
+	// Real TLS 1.3 network peer verification with the existing necessary-only
+	// PEP. The live adapter re-reads actual approval state through reviewBound,
+	// but Run/Decision, risk and executor revocation authorities are fixtures.
+	const executorID = "spiffe://reviewer.test/ns/sandbox/sa/executor"
+	var liveReads atomic.Int32
+	live := liveReviewerExecutorAuthority(func(ctx context.Context, peer, permitID, attemptID string, a action.ActionRequest) error {
+		liveReads.Add(1)
+		digest, err := action.ActionHash(a)
+		if err != nil || peer != executorID || permitID != permit.PermitID ||
+			attemptID != intent.AttemptID || digest != hash {
+			return executorpep.ErrLiveDenied
+		}
+		_, err = reviewBound.VerifyIssue(ctx, a)
+		if errors.Is(err, issuer.ErrDenied) {
+			return executorpep.ErrLiveDenied
+		}
+		return err
+	})
+	gate, err := executorpep.NewResolvedGate(executorpep.Binding{
+		ExecutorSPIFFEID: executorID, TenantID: resolved.TenantID,
+		Audience: resolved.Audience, ClientRoot: root,
+	}, strict, live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The test-only endpoint takes all effect bindings from the accepted
+	// fixture, never from the caller. It has no dispatch/provider code.
+	pepServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		err := gate.Check(r.Context(), r.TLS, permit.PermitID, intent.AttemptID, resolved)
+		switch {
+		case err == nil:
+			w.WriteHeader(http.StatusNoContent)
+		case errors.Is(err, executorpep.ErrBlocked):
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	pepServer.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs: roots, Certificates: []tls.Certificate{loadCert("review-server")}}
+	pepServer.StartTLS()
+	defer pepServer.Close()
+	executor := newHTTP(loadCert("executor"))
+	defer executor.CloseIdleConnections()
+	checkPEP := func(c *http.Client, want int, reads int32) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, pepServer.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != want || liveReads.Load() != reads {
+			t.Fatalf("PEP status=%d want=%d live_reads=%d want=%d", res.StatusCode, want, liveReads.Load(), reads)
+		}
+	}
+	checkPEP(executor, http.StatusNoContent, 2)
+	// Same CA, valid TLS, but neither a Guard workload nor a human reviewer
+	// can impersonate the separately pinned executor identity.
+	checkPEP(workload, http.StatusForbidden, 2)
+	checkPEP(reviewer, http.StatusForbidden, 2)
 	// Separate, trusted test-side approval revocation (not the revoked reviewer).
 	if _, err := ledger.Ledger().Revoke(ctx, approval.Revocation{
 		ID: "live-approval-revoke", ApprovalID: approvalID, Binding: binding, Actor: "security-reviewer",
@@ -361,6 +427,7 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 	if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, postgres.ErrPreEffectBlocked) {
 		t.Fatalf("revoked approval did not fence pre-effect: %v", err)
 	}
+	checkPEP(executor, http.StatusForbidden, 3)
 	// Claim commits a pre-dispatch audit, not an external provider effect.
 	// Require the exact bound audit as well as the absence of provider/UNKNOWN
 	// evidence. This fixture never calls a provider.
@@ -381,6 +448,7 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 		t.Fatalf("unexpected terminal ledger permits=%d evidence=%d intents=%d events=%d audits=%d bound_audits=%d provider_observations=%d unknown_events=%d err=%v", permits, evidence, intents, events, audits, boundAudits, observations, unknowns, err)
 	}
 	t.Log("ACP_GUARD_SAME_OPERATION_PERMIT_PASS permits=1 evidence=1 intents=1 approval_events=3 effects=0 approval_revoked=denied authority=fixture production=false dispatch_audit=1 bound_audit=1 provider_observations=0 unknown_events=0")
+	t.Log("ACP_GUARD_SAME_OPERATION_MTLS_PEP_PASS live_reads=3 executor=necessary_only wrong_peer=denied approval_revoked=denied dispatch=absent authority=fixture production=false")
 }
 
 type liveReviewerPermitAuthority struct{ value issuer.Authorization }
@@ -393,4 +461,12 @@ type liveReviewerPermitRisk struct{ value issuer.RiskEvidence }
 
 func (f liveReviewerPermitRisk) ReadCurrentRisk(context.Context, issuer.ReviewBinding, string) (issuer.RiskEvidence, error) {
 	return f.value, nil
+}
+
+// Only supplied by this interop test; not an independently deployed live
+// authority or effect-time enforcement implementation.
+type liveReviewerExecutorAuthority func(context.Context, string, string, string, action.ActionRequest) error
+
+func (f liveReviewerExecutorAuthority) VerifyResolvedCurrent(ctx context.Context, peer, permitID, attemptID string, a action.ActionRequest) error {
+	return f(ctx, peer, permitID, attemptID, a)
 }
