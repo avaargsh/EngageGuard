@@ -72,3 +72,52 @@ func TestIssuerPostPersistFence(t *testing.T) {
 		})
 	}
 }
+
+func TestIssuerPostPersistAuthorityFence(t *testing.T) {
+	for _, phase := range []string{"unchanged", "denied", "unavailable", "risk_drift", "attempt_drift", "shortened_deadline"} {
+		t.Run(phase, func(t *testing.T) {
+			now := time.Date(2026, 12, 4, 3, 0, 0, 0, time.UTC)
+			resolved := resolvedActionRequest()
+			auth := &fakeAuthority{result: authorizationForAction(t, resolved, now)}
+			ledger := &postPersistFenceLedger{afterPersist: func() {
+				switch phase {
+				case "denied":
+					auth.err = ErrDenied
+				case "unavailable":
+					auth.err = ErrUnavailable
+				case "risk_drift":
+					auth.result.RiskRevision = "different-risk"
+				case "attempt_drift":
+					auth.result.RuntimeAttemptID = "different-attempt"
+				case "shortened_deadline":
+					auth.result.ValidUntil = now.Add(time.Minute)
+				}
+			}}
+			service, err := New(Config{
+				IssuerIdentity: "spiffe://platform.example/ns/guard/sa/issuer",
+				MaxTTL:         5 * time.Minute,
+				Now:            func() time.Time { return now },
+			}, auth, ledger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			permit, err := service.Issue(context.Background(), resolved)
+			if ledger.calls != 1 || auth.calls != 2 {
+				t.Fatalf("expected one durable write and two authority observations: %d/%d", ledger.calls, auth.calls)
+			}
+			if phase == "unchanged" {
+				if err != nil || permit.PermitID == "" {
+					t.Fatalf("unchanged authority denied: %v", err)
+				}
+				return
+			}
+			want := ErrDenied
+			if phase == "unavailable" {
+				want = ErrUnavailable
+			}
+			if !errors.Is(err, want) || permit != (ScopedPermit{}) {
+				t.Fatalf("stale authority returned Permit: %+v %v", permit, err)
+			}
+		})
+	}
+}

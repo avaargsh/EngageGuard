@@ -64,7 +64,7 @@ func TestTrustedIssuerBindsCurrentAuthorityToExactResolvedAction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid current authority rejected: %v", err)
 	}
-	if got.PermitID == "" || ledger.calls != 1 || auth.calls != 1 {
+	if got.PermitID == "" || ledger.calls != 1 || auth.calls != 2 {
 		t.Fatalf("issuer did not persist exactly once: permit=%q ledger=%d authority=%d", got.PermitID, ledger.calls, auth.calls)
 	}
 	if ledger.maxTTL != 5*time.Minute {

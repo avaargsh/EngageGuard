@@ -146,7 +146,7 @@ func TestReviewBoundAuthorityRequiresIndependentCurrentEvidence(t *testing.T) {
 			}
 			p, err := service.Issue(ctx, resolved)
 			if scenario == "valid" || scenario == "base_deadline_shorter" {
-				if err != nil || ledger.calls != 1 || baseReads != 2 || approvalReads != 2 || riskReads != 2 {
+				if err != nil || ledger.calls != 1 || baseReads != 4 || approvalReads != 4 || riskReads != 4 {
 					t.Fatalf("valid review did not reach ledger once: %v", err)
 				}
 				v := p.Draft.Values()
