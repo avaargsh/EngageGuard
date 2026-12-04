@@ -74,7 +74,7 @@ jobs:
             grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/$phase (" "$RUNNER_TEMP/approval-permit.log"
           done
           grep -F -- '--- PASS: TestApprovalBoundPreEffectRejectsMissingApproval (' "$RUNNER_TEMP/approval-permit.log"
-          grep -F -- '--- PASS: TestApprovalBoundPermitLifecycle/revoked/gate_revocation_between_reads (' "$RUNNER_TEMP/approval-permit.log"
+          grep -F -- '--- PASS: TestApprovalBoundPermitLifecycle/revoked/mtls_gate_revocation_between_reads (' "$RUNNER_TEMP/approval-permit.log"
       - run: go vet ./...
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:

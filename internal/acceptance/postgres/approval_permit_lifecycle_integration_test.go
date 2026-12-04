@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"os"
 	"testing"
@@ -177,21 +178,27 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 				t.Fatalf("active approval-bound preflight: %v", err)
 			}
 			assertCounts(1, 1, 1, 2)
-			root, peer := signedExecutorTestPeer(t)
+			root, identity := signedExecutorTestIdentity(t)
 			live := &approvalGateTestAuthority{}
 			gate, err := executorpep.NewResolvedGate(executorpep.Binding{
 				ExecutorSPIFFEID: "spiffe://platform.example/ns/sandbox/sa/executor",
-				TenantID: resolved.TenantID, Audience: resolved.Audience, ClientRoot: root,
+				TenantID:         resolved.TenantID, Audience: resolved.Audience, ClientRoot: root,
 			}, strict, live)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := gate.Check(ctx, peer, permit.PermitID, intent.AttemptID, resolved); err != nil || live.calls != 2 {
+			checkNetwork := func(t *testing.T) error {
+				t.Helper()
+				return executorNetworkGateCheck(t, ctx, root, identity, func(peer *tls.ConnectionState) error {
+					return gate.Check(ctx, peer, permit.PermitID, intent.AttemptID, resolved)
+				})
+			}
+			if err := checkNetwork(t); err != nil || live.calls != 2 {
 				t.Fatalf("active approval gate: %v, live observations=%d", err, live.calls)
 			}
 
 			if phase == "revoked" {
-				t.Run("gate_revocation_between_reads", func(t *testing.T) {
+				t.Run("mtls_gate_revocation_between_reads", func(t *testing.T) {
 					live.calls = 0
 					live.onSecond = func() error {
 						_, err := writer.Ledger().Revoke(ctx, approval.Revocation{
@@ -199,7 +206,7 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 						}, approved.Revision)
 						return err
 					}
-					if err := gate.Check(ctx, peer, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, executorpep.ErrBlocked) || !errors.Is(err, ErrPreEffectBlocked) || live.calls != 2 {
+					if err := checkNetwork(t); !errors.Is(err, executorpep.ErrBlocked) || !errors.Is(err, ErrPreEffectBlocked) || live.calls != 2 {
 						t.Fatalf("revoked between live/ledger pairs: %v, live observations=%d", err, live.calls)
 					}
 					live.onSecond = nil
@@ -242,7 +249,7 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 				t.Fatalf("inactive approval-bound preflight: %v", err)
 			}
 			live.calls = 0
-			if err := gate.Check(ctx, peer, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, executorpep.ErrBlocked) || live.calls != 1 {
+			if err := checkNetwork(t); !errors.Is(err, executorpep.ErrBlocked) || live.calls != 1 {
 				t.Fatalf("inactive approval passed first gate observation: %v, live observations=%d", err, live.calls)
 			}
 			if got, err := reader.GetEffectiveApproved(ctx, binding, id); !errors.Is(err, approval.ErrInactive) || got != (approval.Record{}) {
