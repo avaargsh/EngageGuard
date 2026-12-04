@@ -132,6 +132,19 @@ func TestExternalLiveReviewerActionEvidence(t *testing.T) {
 	if err != nil || !strings.Contains(string(out), "ACP_ACTION_EVIDENCE_CLIENT_LIVE_PASS") {
 		t.Fatalf("independent ACP client failed: %v", err)
 	}
+	formal := exec.CommandContext(ctx, required("GUARD_ACTION_EVIDENCE_FORMAL_BIN"), "-test.v", "-test.run", "^TestExternalGuardReviewerActionTransactionLive$")
+	formal.Env = []string{
+		"PGTEST_DSN=" + required("GUARD_ACTION_EVIDENCE_DSN"),
+		"ACP_ACTION_EVIDENCE_ORIGIN=https://" + listener.Addr().String(),
+		"ACP_ACTION_EVIDENCE_CERT_DIR=" + dir,
+		"ACP_ACTION_EVIDENCE_OPERATION=" + q.Intent.OperationID,
+		"ACP_ACTION_EVIDENCE_HASH=" + q.Intent.ActionHash,
+	}
+	out, err = formal.CombinedOutput()
+	t.Log(string(out))
+	if err != nil || !strings.Contains(string(out), "ACP_REMOTE_EVIDENCE_TRANSACTION_PASS") {
+		t.Fatalf("independent ACP formal transaction failed: %v", err)
+	}
 	var operations, permits, effects int
 	if err := db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM guard_action_operations),(SELECT count(*) FROM guard_permits),(SELECT count(*) FROM guard_execution_audit)").Scan(&operations, &permits, &effects); err != nil || operations != 1 || permits != 0 || effects != 0 {
 		t.Fatalf("unexpected persisted effects: operations=%d permits=%d effects=%d err=%v", operations, permits, effects, err)

@@ -274,6 +274,16 @@ jobs:
           cp ../guard/testdata/interop/acp_reviewer_action_evidence_live_test.go "$driver"
           trap 'rm -f "$driver"' EXIT
           go test -race -c -o "$RUNNER_TEMP/acp-action-evidence" ./internal/admission
+      - name: Compile pinned ACP formal transaction interop driver
+        working-directory: acp
+        shell: bash
+        run: |
+          set -euo pipefail
+          driver=cmd/acp-authority-api/external_guard_action_transaction_live_test.go
+          test ! -e "$driver"
+          cp ../guard/testdata/interop/acp_reviewer_action_transaction_live_test.go "$driver"
+          trap 'rm -f "$driver"' EXIT
+          go test -race -c -o "$RUNNER_TEMP/acp-action-transaction" ./cmd/acp-authority-api
       - name: Generate disposable action evidence mTLS credentials
         shell: bash
         run: |
@@ -305,9 +315,11 @@ jobs:
           GUARD_ACTION_EVIDENCE_DSN: postgres://postgres:reviewer-ci-only@127.0.0.1:5432/postgres?sslmode=disable
           GUARD_ACTION_EVIDENCE_CERT_DIR: ${{ runner.temp }}/action-evidence-tls
           GUARD_ACTION_EVIDENCE_ACP_BIN: ${{ runner.temp }}/acp-action-evidence
+          GUARD_ACTION_EVIDENCE_FORMAL_BIN: ${{ runner.temp }}/acp-action-transaction
         run: |
           set -euo pipefail
           test -x "$GUARD_ACTION_EVIDENCE_ACP_BIN"
+          test -x "$GUARD_ACTION_EVIDENCE_FORMAL_BIN"
           go test -race -count=1 -v ./internal/admission -run '^TestExternalLiveReviewerActionEvidence$' | tee "$RUNNER_TEMP/action-evidence-live.log"
           grep -F 'ACP_ACTION_EVIDENCE_CLIENT_LIVE_PASS exact_receipt=true fresh_challenge=true wrong_hash=denied unknown_operation=denied self_grant=denied wrong_server=unavailable' "$RUNNER_TEMP/action-evidence-live.log"
           grep -F 'GUARD_ACP_ACTION_EVIDENCE_INTEROP_PASS postgres=real mtls=real operations=1 permits=0 effects=0 resolver=fixture production=false' "$RUNNER_TEMP/action-evidence-live.log"
@@ -315,4 +327,7 @@ jobs:
           for phase in short_intent revoke; do
             grep -F -- "--- PASS: TestExternalGuardActionEvidenceClientLive/$phase (" "$RUNNER_TEMP/action-evidence-live.log"
           done
+          grep -F 'ACP_REMOTE_EVIDENCE_ROLLBACK_PASS grants=0 audits=0' "$RUNNER_TEMP/action-evidence-live.log"
+          grep -F 'ACP_REMOTE_EVIDENCE_RECOVERY_PASS grants=1 audits=1' "$RUNNER_TEMP/action-evidence-live.log"
+          grep -F 'ACP_REMOTE_EVIDENCE_TRANSACTION_PASS grants=1 audits=2 revoked=true hash_denied=true production=false' "$RUNNER_TEMP/action-evidence-live.log"
           if grep -F -- '--- SKIP:' "$RUNNER_TEMP/action-evidence-live.log"; then exit 1; fi
