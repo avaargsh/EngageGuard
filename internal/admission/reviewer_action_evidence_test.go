@@ -359,3 +359,35 @@ func TestReviewerActionEvidenceMTLSServerRejectsIncompleteTrustConfiguration(t *
 	}
 	_ = clientCA
 }
+
+
+type reviewerActionEvidenceCancelSource struct {
+	value  action.ActionRequest
+	calls  int
+	cancel context.CancelFunc
+}
+
+func (s *reviewerActionEvidenceCancelSource) ResolveReviewAction(_ context.Context, _ postgres.AcceptedSubmission) (action.ActionRequest, error) {
+	s.calls++
+	if s.calls == 2 {
+		s.cancel()
+	}
+	return s.value, nil
+}
+
+func TestReviewerActionEvidenceResolverClassifiesPostflightCancellationAsUnavailable(t *testing.T) {
+	request, accepted, resolved := reviewerActionEvidenceFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source := &reviewerActionEvidenceCancelSource{value: resolved.value, cancel: cancel}
+	resolver, err := NewReviewerActionEvidenceResolver(accepted, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.ResolveReviewerActionEvidence(ctx, request); !errors.Is(err, ErrReviewerActionEvidenceUnavailable) {
+		t.Fatalf("postflight cancellation mapped to %v, want unavailable", err)
+	}
+	if source.calls != 2 {
+		t.Fatalf("expected both preflight and postflight resolution, calls=%d", source.calls)
+	}
+}
