@@ -137,7 +137,7 @@ func (r *ReviewerActionEvidenceResolver) ResolveReviewerActionEvidence(ctx conte
 
 	// Re-read the durable accepted bytes and independently re-resolve the
 	// current ActionRequest. A cached first result is never a second authority.
-	fresh, _, err := r.readAccepted(ctx, request.Intent.TenantID, request.Intent.OperationID)
+	fresh, freshSubmission, err := r.readAccepted(ctx, request.Intent.TenantID, request.Intent.OperationID)
 	if err != nil {
 		return zero, err
 	}
