@@ -85,6 +85,9 @@ func TestApprovalAdapterRejectsCatalogDrift(t *testing.T) {
 			if _, err := adapter.Get(ctx, b, first.ID); !errors.Is(err, ErrApprovalCatalogDrift) {
 				t.Errorf("Get must reject catalog drift: %v", err)
 			}
+			if got, err := adapter.GetByOperation(ctx, b); !errors.Is(err, ErrApprovalCatalogDrift) || got != (Record{}) {
+				t.Errorf("GetByOperation must reject catalog drift: %+v %v", got, err)
+			}
 			b.OperationID = "op2"
 			if _, err := adapter.Create(ctx, b, "approval2", "requester", expiry); !errors.Is(err, ErrApprovalCatalogDrift) {
 				t.Errorf("Create must reject catalog drift: %v", err)

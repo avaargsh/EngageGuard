@@ -57,11 +57,13 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$GUARD_PG_DSN"
-          go test -race -count=1 -v ./internal/approval -run '^(TestReviewServiceIdentityPostflight|TestPostgresApprovalIndependentPools)$' | tee "$RUNNER_TEMP/approval-postflight.log"
+          go test -race -count=1 -v ./internal/approval -run '^(TestReviewServiceIdentityPostflight|TestPostgresApprovalIndependentPools|TestQueryOperationAuthorityBoundary|TestQueryOperationHTTP)$' | tee "$RUNNER_TEMP/approval-postflight.log"
+          grep -F -- '--- PASS: TestQueryOperationAuthorityBoundary (' "$RUNNER_TEMP/approval-postflight.log"
+          grep -F -- '--- PASS: TestQueryOperationHTTP (' "$RUNNER_TEMP/approval-postflight.log"
           grep -F -- '--- PASS: TestReviewServiceIdentityPostflight (' "$RUNNER_TEMP/approval-postflight.log"
           grep -F -- '--- PASS: TestPostgresApprovalIndependentPools/identity_postflight_before_decision' "$RUNNER_TEMP/approval-postflight.log"
           grep -F -- '--- PASS: TestPostgresApprovalIndependentPools/identity_postflight_before_revocation' "$RUNNER_TEMP/approval-postflight.log"
-          for phase in effective_pending effective_approved effective_revoked; do
+          for phase in effective_pending effective_approved effective_revoked operation_reconnect_pending operation_reconnect_approved operation_reconnect_revoked; do
             grep -F -- "--- PASS: TestPostgresApprovalIndependentPools/$phase (" "$RUNNER_TEMP/approval-postflight.log"
           done
       - name: Require real PostgreSQL approval-bound Permit lifecycle

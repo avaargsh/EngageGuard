@@ -41,6 +41,7 @@ type ReviewAuthority interface {
 
 type ReviewStore interface {
 	Get(context.Context, Binding, string) (Record, error)
+	GetByOperation(context.Context, Binding) (Record, error)
 	DecideApproval(context.Context, Decision, uint64) (Record, error)
 	RevokeApproval(context.Context, Revocation, uint64) (Record, error)
 }
@@ -71,8 +72,8 @@ func NewService(identity PrincipalResolver, authority ReviewAuthority, store Rev
 	return &Service{identity: identity, authority: authority, store: store}, nil
 }
 
-func (s *Service) resolve(ctx context.Context, operation, approvalID string, permission Permission) (Principal, Binding, error) {
-	if s == nil || ctx == nil || !validID(operation) || !validID(approvalID) {
+func (s *Service) resolve(ctx context.Context, operation string, permission Permission) (Principal, Binding, error) {
+	if s == nil || ctx == nil || !validID(operation) {
 		return Principal{}, Binding{}, ErrInvalid
 	}
 	if missingDependency(s.identity) || missingDependency(s.authority) || missingDependency(s.store) {
@@ -124,7 +125,10 @@ func checkedRecord(r Record, err error, b Binding, id string) (Record, error) {
 
 // Query returns historical review state only, not execution authorization.
 func (s *Service) Query(ctx context.Context, operation, approvalID string) (Record, error) {
-	_, b, err := s.resolve(ctx, operation, approvalID, QueryPermission)
+	if !validID(approvalID) {
+		return Record{}, ErrInvalid
+	}
+	_, b, err := s.resolve(ctx, operation, QueryPermission)
 	if err != nil {
 		return Record{}, err
 	}
@@ -132,13 +136,43 @@ func (s *Service) Query(ctx context.Context, operation, approvalID string) (Reco
 	return checkedRecord(r, err, b, approvalID)
 }
 
+// QueryOperation recovers the unique approval reference for an already
+// authorized operation, including terminal history. It cannot enumerate
+// operations, supply a caller-selected binding, or authorize execution.
+func (s *Service) QueryOperation(ctx context.Context, operation string) (Record, error) {
+	p, b, err := s.resolve(ctx, operation, QueryPermission)
+	if err != nil {
+		return Record{}, err
+	}
+	r, readErr := s.store.GetByOperation(ctx, b)
+	// A reconnecting client must still have a valid identity when the
+	// independent ledger read completes, including when no record exists.
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	fresh, err := s.identity.ResolveApprovalPrincipal(ctx)
+	if err != nil || fresh != p {
+		return Record{}, ErrUnauthenticated
+	}
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	if readErr != nil {
+		return Record{}, readErr
+	}
+	if !r.valid() || r.Binding != b {
+		return Record{}, ErrAuthority
+	}
+	return r, nil
+}
+
 // Decide accepts only a decision identity, outcome and expected revision.
 // Actor, tenant, policy and action digest are re-derived on every call.
 func (s *Service) Decide(ctx context.Context, operation, approvalID, decisionID string, outcome Status, expected uint64) (Record, error) {
-	if !validID(decisionID) || (outcome != Approved && outcome != Rejected) || expected == 0 {
+	if !validID(approvalID) || !validID(decisionID) || (outcome != Approved && outcome != Rejected) || expected == 0 {
 		return Record{}, ErrInvalid
 	}
-	p, b, err := s.resolve(ctx, operation, approvalID, DecidePermission)
+	p, b, err := s.resolve(ctx, operation, DecidePermission)
 	if err != nil {
 		return Record{}, err
 	}
@@ -154,10 +188,10 @@ func (s *Service) Decide(ctx context.Context, operation, approvalID, decisionID 
 }
 
 func (s *Service) Revoke(ctx context.Context, operation, approvalID, revocationID string, expected uint64) (Record, error) {
-	if !validID(revocationID) || expected == 0 {
+	if !validID(approvalID) || !validID(revocationID) || expected == 0 {
 		return Record{}, ErrInvalid
 	}
-	p, b, err := s.resolve(ctx, operation, approvalID, RevokePermission)
+	p, b, err := s.resolve(ctx, operation, RevokePermission)
 	if err != nil {
 		return Record{}, err
 	}

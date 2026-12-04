@@ -14,6 +14,7 @@ const maxReviewRequestBytes = 4096
 
 type ReviewService interface {
 	Query(context.Context, string, string) (Record, error)
+	QueryOperation(context.Context, string) (Record, error)
 	Decide(context.Context, string, string, string, Status, uint64) (Record, error)
 	Revoke(context.Context, string, string, string, uint64) (Record, error)
 }
@@ -30,6 +31,10 @@ func NewReviewHandler(service ReviewService) http.Handler {
 type queryRequest struct {
 	OperationID string `json:"operation_id"`
 	ApprovalID  string `json:"approval_id"`
+}
+
+type queryOperationRequest struct {
+	OperationID string `json:"operation_id"`
 }
 
 type decideRequest struct {
@@ -79,7 +84,7 @@ func (h *reviewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	switch r.URL.Path {
-	case "/internal/v1/approvals:query", "/internal/v1/approvals:decide", "/internal/v1/approvals:revoke":
+	case "/internal/v1/approvals:query", "/internal/v1/approvals:query-operation", "/internal/v1/approvals:decide", "/internal/v1/approvals:revoke":
 	default:
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -129,6 +134,14 @@ func (h *reviewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		operation, approvalID = req.OperationID, req.ApprovalID
 		record, err = h.service.Query(r.Context(), req.OperationID, req.ApprovalID)
+	case "/internal/v1/approvals:query-operation":
+		var req queryOperationRequest
+		if decodeReviewRequest(raw, &req) != nil || !validID(req.OperationID) {
+			http.Error(w, "invalid operation query", http.StatusBadRequest)
+			return
+		}
+		operation = req.OperationID
+		record, err = h.service.QueryOperation(r.Context(), operation)
 	case "/internal/v1/approvals:decide":
 		var req decideRequest
 		if decodeReviewRequest(raw, &req) != nil || !validID(req.OperationID) || !validID(req.ApprovalID) || !validID(req.DecisionID) || req.ExpectedRevision == 0 || (req.Outcome != Approved && req.Outcome != Rejected) {
@@ -150,7 +163,8 @@ func (h *reviewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeReviewError(w, err)
 		return
 	}
-	if !record.valid() || record.ID != approvalID || record.Binding.OperationID != operation ||
+	if !record.valid() || record.Binding.OperationID != operation ||
+		(r.URL.Path != "/internal/v1/approvals:query-operation" && record.ID != approvalID) ||
 		(r.URL.Path == "/internal/v1/approvals:decide" && (record.DecisionID != eventID || record.Status != outcome)) ||
 		(r.URL.Path == "/internal/v1/approvals:revoke" && (record.RevocationID != eventID || record.RevokedAt.IsZero())) {
 		http.Error(w, "invalid review receipt", http.StatusServiceUnavailable)

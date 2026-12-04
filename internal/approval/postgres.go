@@ -148,6 +148,59 @@ func (p *Postgres) Get(ctx context.Context, b Binding, id string) (Record, error
 	return p.transact(ctx, b, id, func(tx ledgerTx) (Record, error) { return tx.current() })
 }
 
+// GetByOperation resolves the single approval for an exact authoritative
+// binding. The attested revision-1 unique operation index and primary key
+// let a single statement observe the latest revision without enumerating
+// a tenant's approvals or racing two independent reads. This is read-only
+// historical state, not an authorization or a reservation of that revision.
+func (p *Postgres) GetByOperation(ctx context.Context, b Binding) (Record, error) {
+	if p == nil || p.db == nil || ctx == nil || !b.valid() {
+		return Record{}, ErrInvalid
+	}
+	tx, err := p.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true})
+	if err != nil {
+		return Record{}, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SET LOCAL search_path = pg_catalog`); err != nil {
+		return Record{}, err
+	}
+	if err := verifyApprovalCatalog(ctx, tx, p.schema, p.table); err != nil {
+		return Record{}, err
+	}
+	var id, operation string
+	var revision uint64
+	var raw []byte
+	err = tx.QueryRowContext(ctx, `SELECT approval_id,operation_id,revision,snapshot FROM `+p.table+`
+		WHERE tenant_id=$1 AND approval_id=(
+			SELECT approval_id FROM `+p.table+` WHERE tenant_id=$1 AND operation_id=$2 AND revision=1
+		)
+		ORDER BY revision DESC LIMIT 1`, b.TenantID, b.OperationID).Scan(&id, &operation, &revision, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Record{}, ErrNotFound
+	}
+	if err != nil {
+		return Record{}, err
+	}
+	var r Record
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return Record{}, err
+	}
+	if !r.valid() || r.ID != id || r.Revision != revision || r.Binding.TenantID != b.TenantID ||
+		r.Binding.OperationID != operation || operation != b.OperationID {
+		return Record{}, ErrAuthority
+	}
+	// Do not disclose the existence of an approval for a previous action
+	// hash or policy version when current authoritative state has changed.
+	if r.Binding != b {
+		return Record{}, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return Record{}, err
+	}
+	return r, nil
+}
+
 // GetEffectiveApproved reads the exact current approval and samples PostgreSQL's
 // clock in the same attested transaction. Historical approval is not enough.
 // A successful observation is necessary only: it is not a Permit, does not
