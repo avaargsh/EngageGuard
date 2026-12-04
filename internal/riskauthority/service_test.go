@@ -124,7 +124,7 @@ func testKeys(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey, ed25519.Publ
 	if err != nil { t.Fatal(err) }
 	return rootPub, rootPriv, evalPub, evalPriv
 }
-func testNow() time.Time { return time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC) }
+func testNow() time.Time { return time.Now().UTC().Truncate(time.Second) }
 func digest(data []byte) string { sum := sha256.Sum256(data); return hex.EncodeToString(sum[:]) }
 func signJSON(t *testing.T, private ed25519.PrivateKey, value any) string {
 	t.Helper()
@@ -271,7 +271,7 @@ func TestReadAndRevokeAreTenantAndRevisionBound(t *testing.T) {
 func tlsIdentityRequest(method, path, identity string, body []byte) *http.Request {
 	request := httptest.NewRequest(method, path, strings.NewReader(string(body)))
 	uri, _ := url.Parse(identity)
-	peer := &x509.Certificate{URIs: []*url.URL{uri}, NotBefore: testNow().Add(-time.Hour), NotAfter: testNow().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	peer := &x509.Certificate{URIs: []*url.URL{uri}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 	request.TLS = &tls.ConnectionState{
 		Version: tls.VersionTLS13, HandshakeComplete: true,
 		PeerCertificates: []*x509.Certificate{peer}, VerifiedChains: [][]*x509.Certificate{{peer}},
