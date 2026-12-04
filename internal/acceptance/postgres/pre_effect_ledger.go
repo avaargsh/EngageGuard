@@ -69,9 +69,17 @@ func (s *Store) inspectResolvedPreEffectLedger(
 	if err != nil {
 		return ErrPreEffectBlocked
 	}
+	var sandboxAttempt string
+	if resolved.Capability.ID == action.SandboxOCIStartCapability {
+		binding, err := resolved.OCIStartBinding()
+		if err != nil {
+			return ErrPreEffectBlocked
+		}
+		sandboxAttempt = binding.RuntimeAttemptID
+	}
 	return s.inspectPreEffectLedger(ctx, permitID, attemptID, permitClaimBinding{
 		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
-		RunID: resolved.RunID, DecisionID: resolved.DecisionID,
+		RunID: resolved.RunID, RuntimeAttemptID: sandboxAttempt, DecisionID: resolved.DecisionID,
 		PlanID: resolved.PlanID, PlanHash: resolved.PlanHash, StepID: resolved.StepID,
 		CapabilityID: resolved.Capability.ID, CapabilityVersion: resolved.Capability.Version,
 		CapabilityContractSHA256: resolved.Capability.ContractSHA256,
@@ -124,10 +132,11 @@ func (s *Store) inspectPreEffectLedger(
 			    AND e.plan_hash=$12 AND e.step_id=$13 AND e.capability_id=$14
 			    AND e.capability_version=$15 AND e.capability_contract_sha256=$16
 			    AND e.resource_ref=$17
+			    AND ($18::text='' OR e.runtime_attempt_id=$18)
 		  )`
 		args = append(args, binding.RunID, binding.DecisionID, binding.PlanID,
 			binding.PlanHash, binding.StepID, binding.CapabilityID,
-			binding.CapabilityVersion, binding.CapabilityContractSHA256, binding.ResourceRef)
+			binding.CapabilityVersion, binding.CapabilityContractSHA256, binding.ResourceRef, binding.RuntimeAttemptID)
 	}
 
 	approvalClause := ""
