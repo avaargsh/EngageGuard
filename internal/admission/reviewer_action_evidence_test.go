@@ -26,9 +26,9 @@ func reviewerActionEvidenceFixture(t *testing.T) (ReviewerActionEvidenceRequest,
 	t.Helper()
 	submission := action.ActionSubmission{
 		SchemaVersion: "action-submission.v1",
-		RunID: "run", DecisionID: "decision", PlanID: "plan",
+		RunID:         "run", DecisionID: "decision", PlanID: "plan",
 		PlanHash: strings.Repeat("a", 64), StepID: "step",
-		Capability: action.ActionCapabilitySelector{ID: "sre.metrics.read", Version: "1.0.0"},
+		Capability:  action.ActionCapabilitySelector{ID: "sre.metrics.read", Version: "1.0.0"},
 		ResourceRef: "resource", Arguments: json.RawMessage(`{"name":"metric"}`),
 	}
 	raw, err := json.Marshal(submission)
@@ -42,14 +42,14 @@ func reviewerActionEvidenceFixture(t *testing.T) (ReviewerActionEvidenceRequest,
 	const operationID = "11111111-1111-4111-8111-111111111111"
 	accepted := &reviewAcceptedStub{value: postgres.AcceptedSubmission{
 		Operation: postgres.Operation{TenantID: "tenant-a", OperationID: operationID, Status: "ACCEPTED", SubmissionDigest: digest},
-		Raw: raw,
+		Raw:       raw,
 	}}
 	resolved := action.ActionRequest{
 		SchemaVersion: "action-request.v1",
-		TenantID: "tenant-a", SubjectID: "subject", ActorID: "requester", WorkloadID: "runtime", AgentID: "agent",
+		TenantID:      "tenant-a", SubjectID: "subject", ActorID: "requester", WorkloadID: "runtime", AgentID: "agent",
 		RunID: submission.RunID, DecisionID: submission.DecisionID, PlanID: submission.PlanID,
 		PlanHash: submission.PlanHash, StepID: submission.StepID, OperationID: operationID,
-		Capability: action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: strings.Repeat("b", 64)},
+		Capability:  action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: strings.Repeat("b", 64)},
 		ResourceRef: submission.ResourceRef, Arguments: submission.Arguments,
 		ToolBindingDigest: strings.Repeat("c", 64), PolicyVersion: "policy-v1", Audience: "executor",
 	}
@@ -58,9 +58,9 @@ func reviewerActionEvidenceFixture(t *testing.T) (ReviewerActionEvidenceRequest,
 		t.Fatal(err)
 	}
 	request := ReviewerActionEvidenceRequest{
-		SchemaVersion: ReviewerActionEvidenceSchema,
-		RequestID: "22222222-2222-4222-8222-222222222222",
-		Challenge: strings.Repeat("d", 32),
+		SchemaVersion:   ReviewerActionEvidenceSchema,
+		RequestID:       "22222222-2222-4222-8222-222222222222",
+		Challenge:       strings.Repeat("d", 32),
 		IssuerPrincipal: "issuer-1",
 		Intent: ReviewerActionEvidenceIntent{
 			TenantID: "tenant-a", ProjectID: "project-a", PrincipalID: "recipient-1", ClientID: "client-a",
@@ -103,13 +103,25 @@ func TestReviewerActionEvidenceResolverRejectsUnboundOrStaleEvidence(t *testing.
 		change func(*ReviewerActionEvidenceRequest, *reviewAcceptedStub, *reviewResolvedStub)
 		want   error
 	}{
-		{"wrong tenant", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) { q.Intent.TenantID = "tenant-b" }, ErrReviewerActionEvidenceDenied},
-		{"wrong action hash", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) { q.Intent.ActionHash = strings.Repeat("e", 64) }, ErrReviewerActionEvidenceDenied},
-		{"wrong operation", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) { q.Intent.OperationID = "33333333-3333-4333-8333-333333333333" }, ErrReviewerActionEvidenceDenied},
-		{"not accepted", func(_ *ReviewerActionEvidenceRequest, s *reviewAcceptedStub, _ *reviewResolvedStub) { s.value.Operation.Status = "PENDING" }, ErrReviewerActionEvidenceDenied},
-		{"corrupt accepted digest", func(_ *ReviewerActionEvidenceRequest, s *reviewAcceptedStub, _ *reviewResolvedStub) { s.value.Operation.SubmissionDigest = strings.Repeat("0", 64) }, ErrReviewerActionEvidenceDenied},
+		{"wrong tenant", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) {
+			q.Intent.TenantID = "tenant-b"
+		}, ErrReviewerActionEvidenceDenied},
+		{"wrong action hash", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) {
+			q.Intent.ActionHash = strings.Repeat("e", 64)
+		}, ErrReviewerActionEvidenceDenied},
+		{"wrong operation", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) {
+			q.Intent.OperationID = "33333333-3333-4333-8333-333333333333"
+		}, ErrReviewerActionEvidenceDenied},
+		{"not accepted", func(_ *ReviewerActionEvidenceRequest, s *reviewAcceptedStub, _ *reviewResolvedStub) {
+			s.value.Operation.Status = "PENDING"
+		}, ErrReviewerActionEvidenceDenied},
+		{"corrupt accepted digest", func(_ *ReviewerActionEvidenceRequest, s *reviewAcceptedStub, _ *reviewResolvedStub) {
+			s.value.Operation.SubmissionDigest = strings.Repeat("0", 64)
+		}, ErrReviewerActionEvidenceDenied},
 		{"resolved action drift", func(_ *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, r *reviewResolvedStub) { r.drift = true }, ErrReviewerActionEvidenceDenied},
-		{"resolver unavailable", func(_ *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, r *reviewResolvedStub) { r.err = errors.New("source unavailable") }, ErrReviewerActionEvidenceUnavailable},
+		{"resolver unavailable", func(_ *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, r *reviewResolvedStub) {
+			r.err = errors.New("source unavailable")
+		}, ErrReviewerActionEvidenceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request, accepted, resolved := reviewerActionEvidenceFixture(t)
@@ -130,15 +142,15 @@ func reviewerActionEvidenceTLS(peer string) *tls.ConnectionState {
 	now := time.Now()
 	leaf := &x509.Certificate{
 		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute),
-		KeyUsage: x509.KeyUsageDigitalSignature,
+		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-		URIs: []*url.URL{uri},
+		URIs:        []*url.URL{uri},
 	}
 	root := &x509.Certificate{IsCA: true}
 	return &tls.ConnectionState{
 		HandshakeComplete: true, Version: tls.VersionTLS13,
 		PeerCertificates: []*x509.Certificate{leaf},
-		VerifiedChains: [][]*x509.Certificate{{leaf, root}},
+		VerifiedChains:   [][]*x509.Certificate{{leaf, root}},
 	}
 }
 
@@ -214,7 +226,6 @@ func TestReviewerActionEvidenceHandlerRejectsMissingTLSState(t *testing.T) {
 		t.Fatalf("request without verified TLS was accepted: %d", res.Code)
 	}
 }
-
 
 func TestReviewerActionEvidenceMTLSServerUsesDedicatedTLS13AndPinnedACPIdentity(t *testing.T) {
 	request, accepted, resolved := reviewerActionEvidenceFixture(t)
