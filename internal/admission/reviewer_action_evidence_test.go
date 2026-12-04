@@ -390,3 +390,59 @@ func TestReviewerActionEvidenceResolverClassifiesPostflightCancellationAsUnavail
 		t.Fatalf("expected both preflight and postflight resolution, calls=%d", source.calls)
 	}
 }
+
+func TestReviewerActionEvidenceResolverPostflightFreshness(t *testing.T) {
+	start := time.Date(2026, 12, 4, 3, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name     string
+		advance  time.Duration
+		final    time.Duration
+		deadline time.Duration
+		revoke   bool
+		want     error
+	}{
+		{name: "expires_during_resolution", advance: 5 * time.Second, final: 5 * time.Second, deadline: 5 * time.Second, want: ErrReviewerActionEvidenceDenied},
+		{name: "expires_before_return", advance: 4 * time.Second, final: 5 * time.Second, deadline: 5 * time.Second, want: ErrReviewerActionEvidenceDenied},
+		{name: "clamp_to_intent", advance: time.Second, final: time.Second, deadline: 5 * time.Second},
+		{name: "clock_regresses", advance: -time.Second, final: -time.Second, deadline: time.Minute, want: ErrReviewerActionEvidenceUnavailable},
+		{name: "postflight_clock_regresses", advance: 2 * time.Second, final: time.Second, deadline: time.Minute, want: ErrReviewerActionEvidenceUnavailable},
+		{name: "revoke_has_no_intent_deadline", advance: time.Second, final: time.Second, revoke: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, accepted, resolved := reviewerActionEvidenceFixture(t)
+			request.Intent.ExpiresAt = start.Add(tc.deadline)
+			if tc.revoke {
+				request.Intent.Command = "revoke"
+				request.Intent.ExpiresAt = time.Time{}
+			}
+			resolver, err := NewReviewerActionEvidenceResolver(accepted, resolved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			samples := []time.Time{start, start.Add(tc.advance), start.Add(tc.final)}
+			calls := 0
+			resolver.now = func() time.Time {
+				if calls >= len(samples) {
+					t.Fatal("unexpected clock sample")
+				}
+				value := samples[calls]
+				calls++
+				return value
+			}
+			receipt, err := resolver.ResolveReviewerActionEvidence(context.Background(), request)
+			if tc.want != nil {
+				if !errors.Is(err, tc.want) || receipt != (ReviewerActionEvidenceReceipt{}) {
+					t.Fatalf("invalid freshness returned evidence: %+v %v", receipt, err)
+				}
+				return
+			}
+			expected := start.Add(tc.advance).Add(reviewerActionEvidenceTTL)
+			if !tc.revoke && request.Intent.ExpiresAt.Before(expected) {
+				expected = request.Intent.ExpiresAt
+			}
+			if err != nil || receipt.Status != "VERIFIED" || !receipt.ExpiresAt.Equal(expected) || resolved.calls != 2 {
+				t.Fatalf("incorrect evidence validity: %+v %v", receipt, err)
+			}
+		})
+	}
+}
