@@ -104,11 +104,11 @@ func TestReviewerActionEvidenceResolverRejectsUnboundOrStaleEvidence(t *testing.
 		want   error
 	}{
 		{"wrong tenant", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) { q.Intent.TenantID = "tenant-b" }, ErrReviewerActionEvidenceDenied},
-		{"wrong action hash", func(q *ReviewerActionEvidenceRequest, _, _ *reviewResolvedStub) { q.Intent.ActionHash = strings.Repeat("e", 64) }, ErrReviewerActionEvidenceDenied},
+		{"wrong action hash", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) { q.Intent.ActionHash = strings.Repeat("e", 64) }, ErrReviewerActionEvidenceDenied},
 		{"wrong operation", func(q *ReviewerActionEvidenceRequest, _, _ *reviewResolvedStub) { q.Intent.OperationID = "33333333-3333-4333-8333-333333333333" }, ErrReviewerActionEvidenceDenied},
 		{"not accepted", func(_ *ReviewerActionEvidenceRequest, s *reviewAcceptedStub, _ *reviewResolvedStub) { s.value.Operation.Status = "PENDING" }, ErrReviewerActionEvidenceDenied},
 		{"corrupt accepted digest", func(_ *ReviewerActionEvidenceRequest, s *reviewAcceptedStub, _ *reviewResolvedStub) { s.value.Operation.SubmissionDigest = strings.Repeat("0", 64) }, ErrReviewerActionEvidenceDenied},
-		{"resolved action drift", func(_ *ReviewerActionEvidenceRequest, _, r *reviewResolvedStub) { r.drift = true }, ErrReviewerActionEvidenceDenied},
+		{"resolved action drift", func(_ *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, r *reviewResolvedStub) { r.drift = true }, ErrReviewerActionEvidenceDenied},
 		{"resolver unavailable", func(_ *ReviewerActionEvidenceRequest, _, r *reviewResolvedStub) { r.err = errors.New("source unavailable") }, ErrReviewerActionEvidenceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
