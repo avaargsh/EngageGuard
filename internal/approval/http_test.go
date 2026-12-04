@@ -27,6 +27,12 @@ func (s *httpReviewStub) Query(_ context.Context, op, id string) (Record, error)
 	return s.record, s.err
 }
 
+func (s *httpReviewStub) QueryOperation(_ context.Context, op string) (Record, error) {
+	s.calls++
+	s.op = op
+	return s.record, s.err
+}
+
 func (s *httpReviewStub) Decide(_ context.Context, op, id, event string, status Status, rev uint64) (Record, error) {
 	s.calls++
 	s.op, s.id, s.event, s.status, s.rev = op, id, event, status, rev
@@ -188,4 +194,49 @@ func TestReviewHTTPBoundary(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestQueryOperationHTTP(t *testing.T) {
+	b := Binding{"tenant", "op", strings.Repeat("a", 64), "p1"}
+	now := time.Now().UTC()
+	r, err := New("recovered-id", b, "requester", now, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, body  string
+		record      Record
+		err         error
+		code, calls int
+	}{
+		{"success", `{"operation_id":"op"}`, r, nil, 200, 1},
+		{"caller tenant", `{"operation_id":"op","tenant_id":"other"}`, r, nil, 400, 0},
+		{"caller approval", `{"operation_id":"op","approval_id":"recovered-id"}`, r, nil, 400, 0},
+		{"caller hash", `{"operation_id":"op","action_hash":"forged"}`, r, nil, 400, 0},
+		{"empty operation", `{"operation_id":""}`, r, nil, 400, 0},
+		{"duplicate operation", `{"operation_id":"op","operation_id":"other"}`, r, nil, 400, 0},
+		{"case folded", `{"Operation_ID":"op"}`, r, nil, 400, 0},
+		{"wrong receipt", `{"operation_id":"other"}`, r, nil, 503, 1},
+		{"missing", `{"operation_id":"op"}`, Record{}, ErrNotFound, 404, 1},
+		{"forbidden", `{"operation_id":"op"}`, Record{}, ErrForbidden, 403, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &httpReviewStub{record: tc.record, err: tc.err}
+			req := httptest.NewRequest(http.MethodPost, "/internal/v1/approvals:query-operation", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			out := httptest.NewRecorder()
+			NewReviewHandler(stub).ServeHTTP(out, req)
+			if out.Code != tc.code || stub.calls != tc.calls || out.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("status=%d calls=%d body=%s", out.Code, stub.calls, out.Body.String())
+			}
+			if tc.code == 200 {
+				if stub.op != "op" || stub.id != "" || !strings.Contains(out.Body.String(), `"approval_id":"recovered-id"`) || !strings.Contains(out.Body.String(), `"revision":1`) {
+					t.Fatalf("wrong recovery receipt: %s", out.Body.String())
+				}
+				if strings.Contains(out.Body.String(), "requester") || strings.Contains(out.Body.String(), "action_hash") || strings.Contains(out.Body.String(), "tenant_id") {
+					t.Fatal("private evidence disclosed")
+				}
+			}
+		})
+	}
 }

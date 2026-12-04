@@ -38,17 +38,28 @@ func (x *testReviewAuthority) ResolveForReview(_ context.Context, p Principal, _
 }
 
 type testReviewStore struct {
-	r       Record
-	now     time.Time
-	calls   int
-	lastD   Decision
-	lastV   Revocation
-	lastRev uint64
+	r           Record
+	now         time.Time
+	calls       int
+	lastD       Decision
+	lastV       Revocation
+	lastRev     uint64
+	lastBinding Binding
+	readErr     error
+	afterRead   func()
 }
 
 func (x *testReviewStore) Get(_ context.Context, _ Binding, _ string) (Record, error) {
 	x.calls++
 	return x.r, nil
+}
+func (x *testReviewStore) GetByOperation(_ context.Context, b Binding) (Record, error) {
+	x.calls++
+	x.lastBinding = b
+	if x.afterRead != nil {
+		x.afterRead()
+	}
+	return x.r, x.readErr
 }
 func (x *testReviewStore) DecideApproval(_ context.Context, d Decision, rev uint64) (Record, error) {
 	x.calls++
@@ -211,5 +222,69 @@ func TestReviewServiceIdentityPostflight(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestQueryOperationAuthorityBoundary(t *testing.T) {
+	ctx := context.Background()
+	a := reviewActionFixture()
+	hash, err := action.ActionHash(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Binding{a.TenantID, a.OperationID, hash, a.PolicyVersion}
+	now := time.Now().UTC()
+	r, err := New("approval", b, a.ActorID, now, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*testIdentity, *testReviewAuthority, *testReviewStore)
+		want   error
+		calls  int
+	}{
+		{"reconnect", func(*testIdentity, *testReviewAuthority, *testReviewStore) {}, nil, 1},
+		{"missing", func(_ *testIdentity, _ *testReviewAuthority, l *testReviewStore) { l.readErr = ErrNotFound }, ErrNotFound, 1},
+		{"unauthenticated", func(i *testIdentity, _ *testReviewAuthority, _ *testReviewStore) { i.err = ErrUnauthenticated }, ErrUnauthenticated, 0},
+		{"forbidden", func(_ *testIdentity, a *testReviewAuthority, _ *testReviewStore) { a.err = ErrForbidden }, ErrForbidden, 0},
+		{"cross tenant authority", func(_ *testIdentity, a *testReviewAuthority, _ *testReviewStore) { a.a.TenantID = "other" }, ErrAuthority, 0},
+		{"wrong operation", func(_ *testIdentity, a *testReviewAuthority, _ *testReviewStore) { a.a.OperationID = "other" }, ErrAuthority, 0},
+		{"identity expired during authority", func(i *testIdentity, a *testReviewAuthority, _ *testReviewStore) {
+			a.afterResolve = func() { i.err = ErrUnauthenticated }
+		}, ErrUnauthenticated, 0},
+		{"identity expired during read", func(i *testIdentity, _ *testReviewAuthority, l *testReviewStore) {
+			l.afterRead = func() { i.err = ErrUnauthenticated }
+		}, ErrUnauthenticated, 1},
+		{"identity changed during missing read", func(i *testIdentity, _ *testReviewAuthority, l *testReviewStore) {
+			l.readErr = ErrNotFound
+			l.afterRead = func() { i.p.ActorID = "other" }
+		}, ErrUnauthenticated, 1},
+		{"wrong record tenant", func(_ *testIdentity, _ *testReviewAuthority, l *testReviewStore) { l.r.Binding.TenantID = "other" }, ErrAuthority, 1},
+		{"wrong record action", func(_ *testIdentity, _ *testReviewAuthority, l *testReviewStore) {
+			l.r.Binding.ActionHash = strings.Repeat("0", 64)
+		}, ErrAuthority, 1},
+		{"wrong record policy", func(_ *testIdentity, _ *testReviewAuthority, l *testReviewStore) { l.r.Binding.PolicyVersion = "p2" }, ErrAuthority, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := &testIdentity{p: Principal{TenantID: b.TenantID, ActorID: "reviewer"}}
+			authority := &testReviewAuthority{a: a}
+			store := &testReviewStore{r: r}
+			tc.change(i, authority, store)
+			service, err := NewService(i, authority, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := service.QueryOperation(ctx, b.OperationID)
+			if !errors.Is(err, tc.want) || store.calls != tc.calls {
+				t.Fatalf("query=%+v err=%v calls=%d want=%v/%d", got, err, store.calls, tc.want, tc.calls)
+			}
+			if tc.want == nil && (got != r || store.lastBinding != b || authority.permission != QueryPermission) {
+				t.Fatalf("wrong binding: got=%+v b=%+v permission=%s", got, store.lastBinding, authority.permission)
+			}
+			if tc.want != nil && got != (Record{}) {
+				t.Fatal("failed query disclosed a record")
+			}
+		})
 	}
 }
