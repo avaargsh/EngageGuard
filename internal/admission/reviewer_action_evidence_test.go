@@ -360,7 +360,6 @@ func TestReviewerActionEvidenceMTLSServerRejectsIncompleteTrustConfiguration(t *
 	_ = clientCA
 }
 
-
 type reviewerActionEvidenceCancelSource struct {
 	value  action.ActionRequest
 	calls  int
