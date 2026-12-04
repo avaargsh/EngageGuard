@@ -305,7 +305,7 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 		PlanID: resolved.PlanID, PlanHash: resolved.PlanHash, StepID: resolved.StepID,
 		CapabilityID: resolved.Capability.ID, CapabilityVersion: resolved.Capability.Version,
 		CapabilityContractSHA256: resolved.Capability.ContractSHA256,
-		ActionHash: hash, ToolBindingDigest: resolved.ToolBindingDigest, PolicyVersion: resolved.PolicyVersion,
+		ActionHash:               hash, ToolBindingDigest: resolved.ToolBindingDigest, PolicyVersion: resolved.PolicyVersion,
 		Audience: resolved.Audience, ValidUntil: time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond),
 	}}
 	risk := liveReviewerPermitRisk{value: issuer.RiskEvidence{
@@ -361,11 +361,26 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 	if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, postgres.ErrPreEffectBlocked) {
 		t.Fatalf("revoked approval did not fence pre-effect: %v", err)
 	}
-	var permits, evidence, intents, events, effects int
-	if err := independent.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM guard_permits),(SELECT count(*) FROM guard_permit_authority_evidence),(SELECT count(*) FROM guard_operation_intents),(SELECT count(*) FROM guard_approval_events),(SELECT count(*) FROM guard_execution_audit)").Scan(&permits, &evidence, &intents, &events, &effects); err != nil || permits != 1 || evidence != 1 || intents != 1 || events != 3 || effects != 0 {
-		t.Fatalf("unexpected terminal ledger permits=%d evidence=%d intents=%d events=%d effects=%d err=%v", permits, evidence, intents, events, effects, err)
+	// Claim commits a pre-dispatch audit, not an external provider effect.
+	// Require the exact bound audit as well as the absence of provider/UNKNOWN
+	// evidence. This fixture never calls a provider.
+	var permits, evidence, intents, events, audits, boundAudits, observations, unknowns int
+	if err := independent.QueryRowContext(ctx, `
+		SELECT (SELECT count(*) FROM guard_permits),
+		       (SELECT count(*) FROM guard_permit_authority_evidence),
+		       (SELECT count(*) FROM guard_operation_intents),
+		       (SELECT count(*) FROM guard_approval_events),
+		       (SELECT count(*) FROM guard_execution_audit),
+		       (SELECT count(*) FROM guard_execution_audit WHERE tenant_id=$1 AND operation_id=$2::uuid
+		          AND permit_id=$3::uuid AND attempt_id=$4::uuid AND action_hash=$5
+		          AND event_type='guard.operation.dispatching.v1'),
+		       (SELECT count(*) FROM guard_provider_observations),
+		       (SELECT count(*) FROM guard_operation_unknown_events)
+	`, resolved.TenantID, operation, permit.PermitID, intent.AttemptID, hash).
+		Scan(&permits, &evidence, &intents, &events, &audits, &boundAudits, &observations, &unknowns); err != nil || permits != 1 || evidence != 1 || intents != 1 || events != 3 || audits != 1 || boundAudits != 1 || observations != 0 || unknowns != 0 {
+		t.Fatalf("unexpected terminal ledger permits=%d evidence=%d intents=%d events=%d audits=%d bound_audits=%d provider_observations=%d unknown_events=%d err=%v", permits, evidence, intents, events, audits, boundAudits, observations, unknowns, err)
 	}
-	t.Log("ACP_GUARD_SAME_OPERATION_PERMIT_PASS permits=1 evidence=1 intents=1 approval_events=3 effects=0 approval_revoked=denied authority=fixture production=false")
+	t.Log("ACP_GUARD_SAME_OPERATION_PERMIT_PASS permits=1 evidence=1 intents=1 approval_events=3 effects=0 approval_revoked=denied authority=fixture production=false dispatch_audit=1 bound_audit=1 provider_observations=0 unknown_events=0")
 }
 
 type liveReviewerPermitAuthority struct{ value issuer.Authorization }
