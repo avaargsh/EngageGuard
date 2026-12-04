@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: avaargsh/agent-runtime
-          ref: fbead237f8d5e09480d45d605fc6ff2bf7fc0d2d
+          ref: 428585362fb5d15d165369fc635b561b73928672
           path: runtime
           persist-credentials: false
       - name: Verify exact Guard and pinned Runtime source
@@ -45,7 +45,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git -C runtime rev-parse HEAD)" = 'fbead237f8d5e09480d45d605fc6ff2bf7fc0d2d'
+          test "$(git -C runtime rev-parse HEAD)" = '428585362fb5d15d165369fc635b561b73928672'
           git -C guard rev-parse HEAD
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
