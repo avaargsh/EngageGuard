@@ -198,7 +198,7 @@ func TestSignedPolicyEvaluateReadAndRevokeLifecycle(t *testing.T) {
 }
 
 func TestPolicyAndEvaluationFailClosedOnUntrustedSignaturesAndBindings(t *testing.T) {
-	service, _, _, evaluatorPriv, signedPolicy := testService(t)
+	service, _, rootPriv, evaluatorPriv, signedPolicy := testService(t)
 	admin := WorkloadIdentity{SPIFFEID: testAdminSPIFFE, Role: RolePolicyAdmin}
 	badSignature := signedPolicy
 	badSignature.Signature = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
@@ -207,8 +207,10 @@ func TestPolicyAndEvaluationFailClosedOnUntrustedSignaturesAndBindings(t *testin
 	}
 	badDigest := signedPolicy
 	badDigest.Manifest.PolicyDigest = strings.Repeat("f", 64)
-	badDigest.Signature = signJSON(t, mustRootForTest(t, service, signedPolicy), badDigest.Manifest)
-	_ = badDigest
+	badDigest.Signature = signJSON(t, rootPriv, badDigest.Manifest)
+	if err := service.RegisterPolicy(context.Background(), admin, badDigest); !errors.Is(err, ErrDenied) {
+		t.Fatalf("policy digest mismatch accepted: %v", err)
+	}
 	evaluator := WorkloadIdentity{SPIFFEID: testEvaluatorSPIFFE, TenantID: testTenant, Role: RoleRiskEvaluator}
 	signed := testAssertion(t, evaluatorPriv, signedPolicy.Manifest, StatusAllow)
 	wrongIdentity := evaluator
@@ -269,7 +271,7 @@ func TestReadAndRevokeAreTenantAndRevisionBound(t *testing.T) {
 func tlsIdentityRequest(method, path, identity string, body []byte) *http.Request {
 	request := httptest.NewRequest(method, path, strings.NewReader(string(body)))
 	uri, _ := url.Parse(identity)
-	peer := &x509.Certificate{URIs: []*url.URL{uri}}
+	peer := &x509.Certificate{URIs: []*url.URL{uri}, NotBefore: testNow().Add(-time.Hour), NotAfter: testNow().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 	request.TLS = &tls.ConnectionState{
 		Version: tls.VersionTLS13, HandshakeComplete: true,
 		PeerCertificates: []*x509.Certificate{peer}, VerifiedChains: [][]*x509.Certificate{{peer}},
