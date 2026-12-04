@@ -27,7 +27,7 @@ func TestLiveRuntimeRunSafetyAuthority(t *testing.T) {
 		t.Fatalf("live Runtime acceptance requires %s", name)
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	ca, err := os.ReadFile(required("GUARD_RUNTIME_CA"))
 	if err != nil {
@@ -114,6 +114,7 @@ func TestLiveRuntimeRunSafetyAuthority(t *testing.T) {
 	if _, err := client.GetRunSafetySnapshot(ctx, tenant, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("absent Run was not denied: %v", err)
 	}
+	var assertRuntimePermitBlocked func(string)
 	// Exercise the separately deployed Guard-specific Runtime listener only
 	// in the source-pinned execution-authority acceptance job.
 	if os.Getenv("GUARD_LIVE_RUNTIME_EXECUTION") == "1" {
@@ -164,6 +165,7 @@ func TestLiveRuntimeRunSafetyAuthority(t *testing.T) {
 		if err != nil || got.TurnID != second || got.TurnIndex != 2 || got.RunAttemptID != attemptID {
 			t.Fatalf("latest actual Runtime Turn not resolved: %+v err=%v", got, err)
 		}
+		assertRuntimePermitBlocked = liveRuntimePermitPreflight(t, ctx, required, roots, ca, executionClient, got)
 		// Verify the same exact Turn is denied after the existing breaker
 		// and terminal transitions later in this test.
 		t.Cleanup(func() {
@@ -255,10 +257,16 @@ func TestLiveRuntimeRunSafetyAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDenied()
+	if assertRuntimePermitBlocked != nil {
+		assertRuntimePermitBlocked("breaker_open")
+	}
 	if _, err := db.Exec(ctx, "UPDATE runs SET status='CANCELLED',updated_at=clock_timestamp() WHERE tenant_id=$1 AND run_id=$2::uuid", tenant, runID); err != nil {
 		t.Fatal(err)
 	}
 	assertDenied()
+	if assertRuntimePermitBlocked != nil {
+		assertRuntimePermitBlocked("run_cancelled")
+	}
 	var runs, events int
 	if err := db.QueryRow(ctx, "SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM runtime_outbox)").Scan(&runs, &events); err != nil || runs != 2 || events != 2 {
 		t.Fatalf("read-only network authority created effects: %d/%d %v", runs, events, err)
