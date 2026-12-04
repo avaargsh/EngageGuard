@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: avaargsh/agent-runtime
-          ref: 428585362fb5d15d165369fc635b561b73928672
+          ref: 280ab99c9844645da0518fe8b775d22827bad624
           path: runtime-api
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -67,7 +67,7 @@ jobs:
         run: |
           test "$(git -C acp rev-parse HEAD)" = '424ca92d16c481aac61d5f00379b72d481a2ca18'
           test "$(git -C issuer-fixture rev-parse HEAD)" = '5b0109cbafcf659f2230f7a38fc560b8644332a9'
-          test "$(git -C runtime-api rev-parse HEAD)" = '428585362fb5d15d165369fc635b561b73928672'
+          test "$(git -C runtime-api rev-parse HEAD)" = '280ab99c9844645da0518fe8b775d22827bad624'
           test "$(git -C decision rev-parse HEAD)" = 'cefa650c76576a53551482c4584786b0a79ef289'
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
           git -C guard rev-parse HEAD
