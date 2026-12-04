@@ -250,7 +250,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: avaargsh/agent-control-panel
-          ref: 4023694a609bcfa6987c65d5ad9bf83543432461
+          ref: ddbda1b1967ac711a6861c96cf2c39b8c03a1df2
           path: acp
           persist-credentials: false
       - name: Verify exact interop source pins
@@ -258,7 +258,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git -C acp rev-parse HEAD)" = '4023694a609bcfa6987c65d5ad9bf83543432461'
+          test "$(git -C acp rev-parse HEAD)" = 'ddbda1b1967ac711a6861c96cf2c39b8c03a1df2'
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
           go-version: '1.27.4'
@@ -312,4 +312,7 @@ jobs:
           grep -F 'ACP_ACTION_EVIDENCE_CLIENT_LIVE_PASS exact_receipt=true fresh_challenge=true wrong_hash=denied unknown_operation=denied self_grant=denied wrong_server=unavailable' "$RUNNER_TEMP/action-evidence-live.log"
           grep -F 'GUARD_ACP_ACTION_EVIDENCE_INTEROP_PASS postgres=real mtls=real operations=1 permits=0 effects=0 resolver=fixture production=false' "$RUNNER_TEMP/action-evidence-live.log"
           grep -F -- '--- PASS: TestExternalLiveReviewerActionEvidence ' "$RUNNER_TEMP/action-evidence-live.log"
+          for phase in short_intent revoke; do
+            grep -F -- "--- PASS: TestExternalGuardActionEvidenceClientLive/$phase (" "$RUNNER_TEMP/action-evidence-live.log"
+          done
           if grep -F -- '--- SKIP:' "$RUNNER_TEMP/action-evidence-live.log"; then exit 1; fi

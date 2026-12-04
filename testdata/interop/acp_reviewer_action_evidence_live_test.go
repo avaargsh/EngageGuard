@@ -71,6 +71,23 @@ func TestExternalGuardActionEvidenceClientLive(t *testing.T) {
 	if err != nil || second.Request != fresh || second.SourceDigest == receipt.SourceDigest {
 		t.Fatalf("fresh challenge not bound: %+v %v", second, err)
 	}
+	t.Run("short_intent", func(t *testing.T) {
+		short := q
+		short.Intent.ExpiresAt = time.Now().UTC().Truncate(time.Microsecond).Add(15 * time.Second)
+		got, err := client.ResolveReviewerActionEvidence(ctx, nil, short)
+		if err != nil || got.Request != short || !got.ExpiresAt.After(time.Now()) || !got.ExpiresAt.Equal(short.Intent.ExpiresAt) {
+			t.Fatalf("Guard receipt did not clamp to intent deadline: %+v %v", got, err)
+		}
+	})
+	t.Run("revoke", func(t *testing.T) {
+		revoke := q
+		revoke.Intent.Command = "revoke"
+		revoke.Intent.ExpiresAt = time.Time{}
+		got, err := client.ResolveReviewerActionEvidence(ctx, nil, revoke)
+		if err != nil || got.Request != revoke || !got.ExpiresAt.After(time.Now()) || got.SourceDigest == receipt.SourceDigest {
+			t.Fatalf("revoke evidence not independently bound: %+v %v", got, err)
+		}
+	})
 	for _, tc := range []struct {
 		name   string
 		mutate func(*ReviewerActionEvidenceRequest)
