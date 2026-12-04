@@ -6,8 +6,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/avaargsh/EngageGuard/internal/action"
 	"github.com/avaargsh/EngageGuard/internal/approval"
 )
+
+type baseReviewAuthorityFunc func(context.Context, action.ActionRequest) (Authorization, error)
+
+func (f baseReviewAuthorityFunc) VerifyIssue(ctx context.Context, resolved action.ActionRequest) (Authorization, error) {
+	return f(ctx, resolved)
+}
 
 type approvalReviewReaderFunc func(context.Context, approval.Binding, string) (approval.Record, error)
 
@@ -45,11 +52,11 @@ func TestReviewBoundAuthorityRequiresIndependentCurrentEvidence(t *testing.T) {
 		ValidUntil: now.Add(30 * time.Second),
 	}
 
-	for _, scenario := range []string{"valid", "missing_risk", "risk_denied", "risk_binding_drift", "risk_revision_drift", "risk_postflight_drift", "risk_unavailable", "approval_revoked", "approval_postflight_revoked", "canceled"} {
+	for _, scenario := range []string{"valid", "missing_risk", "risk_denied", "risk_binding_drift", "risk_revision_drift", "risk_postflight_drift", "risk_unavailable", "approval_revoked", "approval_postflight_revoked", "canceled", "base_attempt_drift", "base_turn_drift", "base_policy_drift", "base_denied", "base_unavailable", "base_canceled", "base_deadline_expired", "base_deadline_shorter"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			approvalReads, riskReads := 0, 0
+			baseReads, approvalReads, riskReads := 0, 0, 0
 			ar := approvalReviewReaderFunc(func(_ context.Context, binding approval.Binding, id string) (approval.Record, error) {
 				approvalReads++
 				if binding != b || id != approved.ID {
@@ -87,7 +94,38 @@ func TestReviewBoundAuthorityRequiresIndependentCurrentEvidence(t *testing.T) {
 			if scenario == "missing_risk" {
 				rr = nil
 			}
-			authority, err := NewReviewBoundAuthority(&actionRequestAuthority{result: base}, ar, rr, func() time.Time { return now })
+			baseSource := baseReviewAuthorityFunc(func(_ context.Context, input action.ActionRequest) (Authorization, error) {
+				baseReads++
+				hash, err := action.ActionHash(input)
+				if err != nil || hash != base.ActionHash {
+					t.Fatal("base authority received modified action")
+				}
+				// Source-owned mutation must not affect the next authority read.
+				input.Arguments[0] = '!'
+				current := base
+				if baseReads == 2 {
+					switch scenario {
+					case "base_attempt_drift":
+						current.RuntimeAttemptID = "different-attempt"
+					case "base_turn_drift":
+						current.TurnID = "different-turn"
+					case "base_policy_drift":
+						current.PolicyVersion = "different-policy"
+					case "base_denied":
+						return Authorization{}, ErrDenied
+					case "base_unavailable":
+						return Authorization{}, errors.New("base authority unavailable")
+					case "base_canceled":
+						cancel()
+					case "base_deadline_expired":
+						current.ValidUntil = now
+					case "base_deadline_shorter":
+						current.ValidUntil = now.Add(20 * time.Second)
+					}
+				}
+				return current, nil
+			})
+			authority, err := NewReviewBoundAuthority(baseSource, ar, rr, func() time.Time { return now })
 			if scenario == "missing_risk" {
 				if !errors.Is(err, ErrUnavailable) || authority != nil {
 					t.Fatalf("missing risk source accepted: %v", err)
@@ -107,19 +145,23 @@ func TestReviewBoundAuthorityRequiresIndependentCurrentEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			p, err := service.Issue(ctx, resolved)
-			if scenario == "valid" {
-				if err != nil || ledger.calls != 1 || approvalReads != 2 || riskReads != 2 {
+			if scenario == "valid" || scenario == "base_deadline_shorter" {
+				if err != nil || ledger.calls != 1 || baseReads != 2 || approvalReads != 2 || riskReads != 2 {
 					t.Fatalf("valid review did not reach ledger once: %v", err)
 				}
 				v := p.Draft.Values()
+				until := risk.ValidUntil
+				if scenario == "base_deadline_shorter" {
+					until = now.Add(20 * time.Second)
+				}
 				if v.ApprovalRef != approved.ID || v.RiskRevision != risk.Revision ||
-					!v.ExpiresAt.Equal(risk.ValidUntil) || v.RuntimeAttemptID != base.RuntimeAttemptID || v.TurnID != base.TurnID {
+					!v.ExpiresAt.Equal(until) || v.RuntimeAttemptID != base.RuntimeAttemptID || v.TurnID != base.TurnID {
 					t.Fatalf("review lost authority or expiry binding: %+v", v)
 				}
 				return
 			}
 			want := ErrDenied
-			if scenario == "risk_unavailable" || scenario == "canceled" {
+			if scenario == "risk_unavailable" || scenario == "canceled" || scenario == "base_unavailable" || scenario == "base_canceled" {
 				want = ErrUnavailable
 			}
 			if !errors.Is(err, want) || p != (ScopedPermit{}) || ledger.calls != 0 {
