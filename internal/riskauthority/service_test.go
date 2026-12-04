@@ -104,7 +104,7 @@ func (m *memoryStore) Revoke(_ context.Context, tenant, decisionID, revision, re
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	decision, ok := m.decisions[decisionID]
-	if !ok || decision.TenantID != tenant { return Decision{}, ErrNotFound }
+	if !ok || decision.Binding.TenantID != tenant { return Decision{}, ErrNotFound }
 	if decision.Revision != revision { return Decision{}, ErrConflict }
 	if old, ok := m.revocations[decisionID]; ok {
 		if old.by == revokedBy && old.reason == reasonDigest { decision.Revoked = true; decision.RevocationEpoch = 2; return decision, nil }
