@@ -22,7 +22,6 @@ const reviewerEvidenceTestPeer = "spiffe://reviewer.test/ns/acp/sa/authority"
 
 func reviewerActionEvidenceFixture(t *testing.T) (ReviewerActionEvidenceRequest, *reviewAcceptedStub, *reviewResolvedStub) {
 	t.Helper()
-	ctx := context.Background()
 	submission := action.ActionSubmission{
 		SchemaVersion: "action-submission.v1",
 		RunID: "run", DecisionID: "decision", PlanID: "plan",
@@ -68,7 +67,6 @@ func reviewerActionEvidenceFixture(t *testing.T) (ReviewerActionEvidenceRequest,
 			ExpiresAt: time.Now().UTC().Truncate(time.Microsecond).Add(5 * time.Minute),
 		},
 	}
-	_ = ctx
 	return request, accepted, &reviewResolvedStub{value: resolved}
 }
 
@@ -103,7 +101,7 @@ func TestReviewerActionEvidenceResolverRejectsUnboundOrStaleEvidence(t *testing.
 		change func(*ReviewerActionEvidenceRequest, *reviewAcceptedStub, *reviewResolvedStub)
 		want   error
 	}{
-		{"wrong tenant", func(q *ReviewerActionEvidenceRequest, _, _ *reviewResolvedStub) { q.Intent.TenantID = "tenant-b" }, ErrReviewerActionEvidenceDenied},
+		{"wrong tenant", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) { q.Intent.TenantID = "tenant-b" }, ErrReviewerActionEvidenceDenied},
 		{"wrong action hash", func(q *ReviewerActionEvidenceRequest, _, _ *reviewResolvedStub) { q.Intent.ActionHash = strings.Repeat("e", 64) }, ErrReviewerActionEvidenceDenied},
 		{"wrong operation", func(q *ReviewerActionEvidenceRequest, _, _ *reviewResolvedStub) { q.Intent.OperationID = "33333333-3333-4333-8333-333333333333" }, ErrReviewerActionEvidenceDenied},
 		{"not accepted", func(_ *ReviewerActionEvidenceRequest, s *reviewAcceptedStub, _ *reviewResolvedStub) { s.value.Operation.Status = "PENDING" }, ErrReviewerActionEvidenceDenied},
