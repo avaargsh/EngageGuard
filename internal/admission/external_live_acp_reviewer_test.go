@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -217,10 +218,28 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 			t.Fatalf("durable state events=%d operations=%d permits=%d effects=%d err=%v", n, operations, permits, effects, err)
 		}
 	}
+	evidenceResolver, err := NewReviewerActionEvidenceResolver(store, liveReviewerResolvedFixture{value: resolved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidenceHandler, err := NewReviewerActionEvidenceHandler(evidenceResolver, reviewerEvidenceTestPeer, p.TenantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidenceServer, err := NewReviewerActionEvidenceMTLSServer("127.0.0.1:0", evidenceHandler, loadCert("evidence-server"), roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidenceListener, err := net.Listen("tcp", evidenceServer.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = evidenceServer.ServeTLS(evidenceListener, "", "") }()
+	defer evidenceServer.Close()
 	counts(1, pending)
 	// The parent issues only this independently computed action digest and
 	// operation. Each message is acknowledged before the next PG mutation.
-	fmt.Printf("GUARD_LIVE_REVIEWER_READY %s %s\n", operation, hash)
+	fmt.Printf("GUARD_LIVE_REVIEWER_READY %s %s https://%s\n", operation, hash, evidenceListener.Addr().String())
 	var approved approval.Record
 	var receipt []byte
 	scanner := bufio.NewScanner(os.Stdin)
