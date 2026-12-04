@@ -69,12 +69,27 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$GUARD_PG_DSN"
-          go test -race -count=1 -v ./internal/acceptance/postgres -run '^(TestApprovalBoundPermitLifecycle|TestApprovalBoundPreEffectRejectsMissingApproval)$' | tee "$RUNNER_TEMP/approval-permit.log"
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^(TestApprovalBoundPermitLifecycle|TestApprovalBoundPreEffectRejectsMissingApproval|TestApprovalRevokedAfterPermitCommit)$' | tee "$RUNNER_TEMP/approval-permit.log"
           for phase in revoked expired; do
             grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/$phase (" "$RUNNER_TEMP/approval-permit.log"
           done
           grep -F -- '--- PASS: TestApprovalBoundPreEffectRejectsMissingApproval (' "$RUNNER_TEMP/approval-permit.log"
+          grep -F -- '--- PASS: TestApprovalRevokedAfterPermitCommit (' "$RUNNER_TEMP/approval-permit.log"
           grep -F -- '--- PASS: TestApprovalBoundPermitLifecycle/revoked/mtls_gate_revocation_between_reads (' "$RUNNER_TEMP/approval-permit.log"
+      - name: Require independent issuer review evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v ./internal/issuer -run '^(TestReviewBoundAuthorityRequiresIndependentCurrentEvidence|TestIssuerPostPersistAuthorityFence)$' | tee "$RUNNER_TEMP/issuer-review.log"
+          for phase in valid missing_risk risk_denied risk_binding_drift risk_revision_drift risk_postflight_drift risk_unavailable approval_revoked approval_postflight_revoked canceled base_attempt_drift base_turn_drift base_policy_drift base_denied base_unavailable base_canceled base_deadline_expired base_deadline_shorter; do
+            grep -F -- "--- PASS: TestReviewBoundAuthorityRequiresIndependentCurrentEvidence/$phase (" "$RUNNER_TEMP/issuer-review.log"
+          done
+          for phase in unchanged denied unavailable risk_drift attempt_drift shortened_deadline; do
+            grep -F -- "--- PASS: TestIssuerPostPersistAuthorityFence/$phase (" "$RUNNER_TEMP/issuer-review.log"
+          done
+          for phase in revoked expired; do
+            grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/$phase/risk_denied_before_issue (" "$RUNNER_TEMP/approval-permit.log"
+          done
       - name: Require reviewer action evidence postflight freshness
         shell: bash
         run: |

@@ -16,38 +16,14 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-// Test-only composition: non-approval authorities are deliberately fixtures.
-// No production issuer, role, provider or dispatch route is registered here.
-type approvalBoundTestAuthority struct {
-	source    issuer.Authority
-	approvals *approval.Postgres
+// Risk is still a test-only source. Production must independently authenticate
+// an actual risk authority and supply its current policy-bound decision.
+type lifecycleRiskSource struct {
+	evidence issuer.RiskEvidence
 }
 
-func (a approvalBoundTestAuthority) VerifyIssue(ctx context.Context, resolved action.ActionRequest) (issuer.Authorization, error) {
-	auth, err := a.source.VerifyIssue(ctx, resolved)
-	if err != nil {
-		return issuer.Authorization{}, err
-	}
-	hash, err := action.ActionHash(resolved)
-	if err != nil {
-		return issuer.Authorization{}, issuer.ErrDenied
-	}
-	binding := approval.Binding{
-		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
-		ActionHash: hash, PolicyVersion: resolved.PolicyVersion,
-	}
-	record, err := a.approvals.GetEffectiveApproved(ctx, binding, auth.ApprovalRef)
-	if errors.Is(err, approval.ErrInactive) || errors.Is(err, approval.ErrNotFound) || errors.Is(err, approval.ErrInvalid) {
-		return issuer.Authorization{}, issuer.ErrDenied
-	}
-	if err != nil {
-		return issuer.Authorization{}, issuer.ErrUnavailable
-	}
-	// The Permit lifetime cannot exceed the approval's immutable expiry.
-	if record.ExpiresAt.Before(auth.ValidUntil) {
-		auth.ValidUntil = record.ExpiresAt
-	}
-	return auth, nil
+func (s *lifecycleRiskSource) ReadCurrentRisk(_ context.Context, _ issuer.ReviewBinding, _ string) (issuer.RiskEvidence, error) {
+	return s.evidence, nil
 }
 
 // The independent live authorities remain fixtures. The second read hook
@@ -91,11 +67,23 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			risk := &lifecycleRiskSource{evidence: issuer.RiskEvidence{
+				Binding: issuer.ReviewBinding{
+					TenantID: resolved.TenantID, OperationID: resolved.OperationID,
+					ActionHash: fixture.result.ActionHash, PolicyVersion: resolved.PolicyVersion,
+				},
+				Revision: fixture.result.RiskRevision, Status: issuer.RiskAllowed,
+				ValidUntil: fixture.result.ValidUntil,
+			}}
+			authority, err := issuer.NewReviewBoundAuthority(fixture, reader, risk, time.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
 			service, err := issuer.New(issuer.Config{
 				IssuerIdentity: "spiffe://platform.example/ns/guard/sa/issuer",
 				MaxTTL:         5 * time.Minute,
 				Now:            time.Now,
-			}, approvalBoundTestAuthority{source: fixture, approvals: reader}, ledger)
+			}, authority, ledger)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -152,6 +140,18 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Run("risk_denied_before_issue", func(t *testing.T) {
+				risk.evidence.Status = "DENY"
+				defer func() { risk.evidence.Status = issuer.RiskAllowed }()
+				p, err := service.Issue(ctx, resolved)
+				if !errors.Is(err, issuer.ErrDenied) || p != (issuer.ScopedPermit{}) {
+					t.Fatalf("denied risk issued Permit: %+v %v", p, err)
+				}
+			})
+			if t.Failed() {
+				return
+			}
+			assertCounts(0, 0, 0, 2)
 			permit, err := service.Issue(ctx, resolved)
 			if err != nil {
 				t.Fatal(err)
@@ -287,5 +287,103 @@ func TestApprovalBoundPreEffectRejectsMissingApproval(t *testing.T) {
 	}
 	if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, ErrPreEffectBlocked) {
 		t.Fatalf("missing approval accepted by strict preflight: %v", err)
+	}
+}
+
+// The hook runs only after the actual Permit ledger reports a durable commit.
+type permitCommitHook struct {
+	issuer.PermitLedger
+	afterCommit func() error
+}
+
+func (l permitCommitHook) PersistIssuedPermit(ctx context.Context, draft issuer.PermitDraft, ttl time.Duration) (issuer.PersistedPermit, error) {
+	persisted, err := l.PermitLedger.PersistIssuedPermit(ctx, draft, ttl)
+	if err != nil {
+		return issuer.PersistedPermit{}, err
+	}
+	if err := l.afterCommit(); err != nil {
+		return issuer.PersistedPermit{}, err
+	}
+	return persisted, nil
+}
+
+func TestApprovalRevokedAfterPermitCommit(t *testing.T) {
+	store, db := integrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, fixture, resolved := acceptedPermitIssuer(t, store)
+	writer, err := approval.NewPostgres(db, store.trustedSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pgx.ParseConfig(os.Getenv("GUARD_PG_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerDB := stdlib.OpenDB(*cfg)
+	defer readerDB.Close()
+	reader, err := approval.NewPostgres(readerDB, store.trustedSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := approval.Binding{
+		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
+		ActionHash: fixture.result.ActionHash, PolicyVersion: resolved.PolicyVersion,
+	}
+	id := fixture.result.ApprovalRef
+	pending, err := writer.Create(ctx, binding, id, "requester", time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved, err := writer.Ledger().Decide(ctx, approval.Decision{
+		ID: "approve-1", ApprovalID: id, Binding: binding,
+		Reviewer: "reviewer", Outcome: approval.Approved,
+	}, pending.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	risk := &lifecycleRiskSource{evidence: issuer.RiskEvidence{
+		Binding: issuer.ReviewBinding(binding), Revision: fixture.result.RiskRevision,
+		Status: issuer.RiskAllowed, ValidUntil: fixture.result.ValidUntil,
+	}}
+	authority, err := issuer.NewReviewBoundAuthority(fixture, reader, risk, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := NewPermitIssuerLedger(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookCalls := 0
+	hook := permitCommitHook{PermitLedger: ledger, afterCommit: func() error {
+		hookCalls++
+		_, err := writer.Ledger().Revoke(ctx, approval.Revocation{
+			ID: "revoke-1", ApprovalID: id, Binding: binding, Actor: "security-reviewer",
+		}, approved.Revision)
+		return err
+	}}
+	service, err := issuer.New(issuer.Config{
+		IssuerIdentity: "spiffe://platform.example/ns/guard/sa/issuer",
+		MaxTTL:         5 * time.Minute,
+		Now:            time.Now,
+	}, authority, hook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if p, err := service.Issue(ctx, resolved); !errors.Is(err, issuer.ErrDenied) || p != (issuer.ScopedPermit{}) {
+			t.Fatalf("revoked approval returned Permit: %+v %v", p, err)
+		}
+	}
+	var permits, evidence, intents, events int
+	if err := db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM guard_permits),
+		(SELECT count(*) FROM guard_permit_authority_evidence),
+		(SELECT count(*) FROM guard_operation_intents),
+		(SELECT count(*) FROM guard_approval_events)`).Scan(&permits, &evidence, &intents, &events); err != nil {
+		t.Fatal(err)
+	}
+	if hookCalls != 1 || permits != 1 || evidence != 1 || intents != 0 || events != 3 {
+		t.Fatalf("unexpected durable history: commits=%d permits=%d evidence=%d intents=%d events=%d", hookCalls, permits, evidence, intents, events)
 	}
 }
