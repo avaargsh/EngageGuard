@@ -23,6 +23,7 @@ import (
 	"github.com/avaargsh/EngageGuard/internal/acceptance/postgres"
 	"github.com/avaargsh/EngageGuard/internal/action"
 	"github.com/avaargsh/EngageGuard/internal/approval"
+	"github.com/avaargsh/EngageGuard/internal/issuer"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -295,4 +296,86 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 		t.Fatal("unexpected extra fixture phase")
 	}
 	t.Log("GUARD_LIVE_APPROVAL_LEDGER_PASS operations=1 events=2 permits=0 execution_audit=0 persistent_client=true")
+	// Reviewer permission revocation does not revoke the existing approval.
+	// Exercise the same operation's actual issuer and strict pre-effect ledger.
+	// Run/Decision authority and risk remain explicitly test-only fixtures.
+	base := liveReviewerPermitAuthority{value: issuer.Authorization{
+		TenantID: resolved.TenantID, RunID: resolved.RunID, RuntimeAttemptID: "fixture-attempt", TurnID: "fixture-turn",
+		ApprovalRef: approvalID, RiskRevision: "fixture-risk-1", DecisionID: resolved.DecisionID,
+		PlanID: resolved.PlanID, PlanHash: resolved.PlanHash, StepID: resolved.StepID,
+		CapabilityID: resolved.Capability.ID, CapabilityVersion: resolved.Capability.Version,
+		CapabilityContractSHA256: resolved.Capability.ContractSHA256,
+		ActionHash: hash, ToolBindingDigest: resolved.ToolBindingDigest, PolicyVersion: resolved.PolicyVersion,
+		Audience: resolved.Audience, ValidUntil: time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond),
+	}}
+	risk := liveReviewerPermitRisk{value: issuer.RiskEvidence{
+		Binding: issuer.ReviewBinding(binding), Revision: base.value.RiskRevision,
+		Status: issuer.RiskAllowed, ValidUntil: base.value.ValidUntil,
+	}}
+	reviewBound, err := issuer.NewReviewBoundAuthority(base, reader, risk, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permitLedger, err := postgres.NewPermitIssuerLedger(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := issuer.New(issuer.Config{
+		IssuerIdentity: "spiffe://reviewer.test/ns/guard/sa/issuer", MaxTTL: 2 * time.Minute, Now: time.Now,
+	}, reviewBound, permitLedger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit, err := service.Issue(ctx, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := permit.Draft.Values()
+	if v.OperationID != operation || v.ActionHash != hash || v.ApprovalRef != approvalID {
+		t.Fatalf("Permit lost same-operation approval binding: %+v", v)
+	}
+	replay, err := service.Issue(ctx, resolved)
+	if err != nil || replay != permit {
+		t.Fatalf("Permit replay changed durable receipt: %+v %v", replay, err)
+	}
+	intent, err := store.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strict, err := postgres.NewApprovalBoundPreEffectLedger(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); err != nil {
+		t.Fatalf("approved operation pre-effect inspection: %v", err)
+	}
+	// Separate, trusted test-side approval revocation (not the revoked reviewer).
+	if _, err := ledger.Ledger().Revoke(ctx, approval.Revocation{
+		ID: "live-approval-revoke", ApprovalID: approvalID, Binding: binding, Actor: "security-reviewer",
+	}, approved.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := service.Issue(ctx, resolved); !errors.Is(err, issuer.ErrDenied) || got != (issuer.ScopedPermit{}) {
+		t.Fatalf("revoked approval returned Permit: %+v %v", got, err)
+	}
+	if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, postgres.ErrPreEffectBlocked) {
+		t.Fatalf("revoked approval did not fence pre-effect: %v", err)
+	}
+	var permits, evidence, intents, events, effects int
+	if err := independent.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM guard_permits),(SELECT count(*) FROM guard_permit_authority_evidence),(SELECT count(*) FROM guard_operation_intents),(SELECT count(*) FROM guard_approval_events),(SELECT count(*) FROM guard_execution_audit)").Scan(&permits, &evidence, &intents, &events, &effects); err != nil || permits != 1 || evidence != 1 || intents != 1 || events != 3 || effects != 0 {
+		t.Fatalf("unexpected terminal ledger permits=%d evidence=%d intents=%d events=%d effects=%d err=%v", permits, evidence, intents, events, effects, err)
+	}
+	t.Log("ACP_GUARD_SAME_OPERATION_PERMIT_PASS permits=1 evidence=1 intents=1 approval_events=3 effects=0 approval_revoked=denied authority=fixture production=false")
+}
+
+type liveReviewerPermitAuthority struct{ value issuer.Authorization }
+
+func (f liveReviewerPermitAuthority) VerifyIssue(context.Context, action.ActionRequest) (issuer.Authorization, error) {
+	return f.value, nil
+}
+
+type liveReviewerPermitRisk struct{ value issuer.RiskEvidence }
+
+func (f liveReviewerPermitRisk) ReadCurrentRisk(context.Context, issuer.ReviewBinding, string) (issuer.RiskEvidence, error) {
+	return f.value, nil
 }
