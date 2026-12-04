@@ -21,30 +21,30 @@ import (
 )
 
 const (
-	riskReaderTenant = "tenant-a"
-	riskReaderOperation = "11111111-1111-4111-8111-111111111111"
-	riskReaderActionHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	riskReaderTenant        = "tenant-a"
+	riskReaderOperation     = "11111111-1111-4111-8111-111111111111"
+	riskReaderActionHash    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	riskReaderPolicyVersion = "policy-v1"
-	riskReaderRevision = "risk-revision-7"
-	riskReaderServerSPIFFE = "spiffe://platform.example/ns/risk-authority/sa/api"
-	riskReaderClientSPIFFE = "spiffe://platform.example/ns/tenant-a/sa/guard-risk-reader"
+	riskReaderRevision      = "risk-revision-7"
+	riskReaderServerSPIFFE  = "spiffe://platform.example/ns/risk-authority/sa/api"
+	riskReaderClientSPIFFE  = "spiffe://platform.example/ns/tenant-a/sa/guard-risk-reader"
 )
 
 type riskReaderTestReceipt struct {
-	SchemaVersion  string    `json:"schema_version"`
-	DecisionID     string    `json:"decision_id"`
-	TenantID       string    `json:"tenant_id"`
-	OperationID    string    `json:"operation_id"`
-	ActionHash     string    `json:"action_hash"`
-	PolicyVersion  string    `json:"policy_version"`
-	Revision       string    `json:"revision"`
-	PolicyDigest   string    `json:"policy_digest"`
-	EvidenceDigest string    `json:"evidence_digest"`
-	RevocationEpoch uint64   `json:"revocation_epoch"`
-	Status         string    `json:"status"`
-	Revoked        bool      `json:"revoked"`
-	IssuedAt       time.Time `json:"issued_at"`
-	ExpiresAt      time.Time `json:"expires_at"`
+	SchemaVersion   string    `json:"schema_version"`
+	DecisionID      string    `json:"decision_id"`
+	TenantID        string    `json:"tenant_id"`
+	OperationID     string    `json:"operation_id"`
+	ActionHash      string    `json:"action_hash"`
+	PolicyVersion   string    `json:"policy_version"`
+	Revision        string    `json:"revision"`
+	PolicyDigest    string    `json:"policy_digest"`
+	EvidenceDigest  string    `json:"evidence_digest"`
+	RevocationEpoch uint64    `json:"revocation_epoch"`
+	Status          string    `json:"status"`
+	Revoked         bool      `json:"revoked"`
+	IssuedAt        time.Time `json:"issued_at"`
+	ExpiresAt       time.Time `json:"expires_at"`
 }
 
 type riskReaderTestRequest struct {
@@ -65,19 +65,19 @@ func riskReaderBinding() ReviewBinding {
 
 func riskReaderValidReceipt(now time.Time) riskReaderTestReceipt {
 	return riskReaderTestReceipt{
-		SchemaVersion: "engageguard.risk-evidence.v1",
-		DecisionID: "risk-decision-7",
-		TenantID: riskReaderTenant,
-		OperationID: riskReaderOperation,
-		ActionHash: riskReaderActionHash,
-		PolicyVersion: riskReaderPolicyVersion,
-		Revision: riskReaderRevision,
-		PolicyDigest: strings.Repeat("b", 64),
-		EvidenceDigest: strings.Repeat("c", 64),
+		SchemaVersion:   "engageguard.risk-evidence.v1",
+		DecisionID:      "risk-decision-7",
+		TenantID:        riskReaderTenant,
+		OperationID:     riskReaderOperation,
+		ActionHash:      riskReaderActionHash,
+		PolicyVersion:   riskReaderPolicyVersion,
+		Revision:        riskReaderRevision,
+		PolicyDigest:    strings.Repeat("b", 64),
+		EvidenceDigest:  strings.Repeat("c", 64),
 		RevocationEpoch: 4,
-		Status: RiskAllowed,
-		IssuedAt: now.Add(-time.Minute),
-		ExpiresAt: now.Add(5*time.Minute),
+		Status:          RiskAllowed,
+		IssuedAt:        now.Add(-time.Minute),
+		ExpiresAt:       now.Add(5 * time.Minute),
 	}
 }
 
@@ -89,13 +89,13 @@ func riskReaderTestCA(t *testing.T) (*x509.Certificate, ed25519.PrivateKey) {
 	}
 	now := time.Now()
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(now.UnixNano()),
-		Subject: pkix.Name{CommonName: "risk-reader-test-ca"},
-		NotBefore: now.Add(-time.Hour),
-		NotAfter: now.Add(24*time.Hour),
-		IsCA: true,
+		SerialNumber:          big.NewInt(now.UnixNano()),
+		Subject:               pkix.Name{CommonName: "risk-reader-test-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		IsCA:                  true,
 		BasicConstraintsValid: true,
-		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, key)
 	if err != nil {
@@ -121,12 +121,12 @@ func riskReaderTestLeaf(t *testing.T, ca *x509.Certificate, caKey ed25519.Privat
 	now := time.Now()
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(now.UnixNano()),
-		Subject: pkix.Name{CommonName: "risk-reader-test-leaf"},
-		NotBefore: now.Add(-time.Minute),
-		NotAfter: now.Add(time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{usage},
-		URIs: []*url.URL{uri},
+		Subject:      pkix.Name{CommonName: "risk-reader-test-leaf"},
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
+		URIs:         []*url.URL{uri},
 	}
 	if usage == x509.ExtKeyUsageServerAuth {
 		template.DNSNames = []string{"localhost"}
@@ -152,10 +152,10 @@ func riskReaderTestServer(t *testing.T, identity string, serverUsage x509.ExtKey
 	roots.AddCert(ca)
 	srv := httptest.NewUnstartedServer(handler)
 	srv.TLS = &tls.Config{
-		MinVersion: tls.VersionTLS13,
+		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{serverCert},
-		ClientAuth: tls.RequireAndVerifyClientCert,
-		ClientCAs: roots,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    roots,
 	}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
@@ -165,12 +165,12 @@ func riskReaderTestServer(t *testing.T, identity string, serverUsage x509.ExtKey
 func riskReaderNewClient(t *testing.T, srv *httptest.Server, roots *x509.CertPool, credential tls.Certificate) *MTLSCurrentRiskReader {
 	t.Helper()
 	reader, err := NewMTLSCurrentRiskReader(RiskReaderConfig{
-		Origin: srv.URL,
+		Origin:               srv.URL,
 		ExpectedServerSPIFFE: riskReaderServerSPIFFE,
 		ExpectedClientSPIFFE: riskReaderClientSPIFFE,
-		TenantID: riskReaderTenant,
-		Roots: roots,
-		Credential: credential,
+		TenantID:             riskReaderTenant,
+		Roots:                roots,
+		Credential:           credential,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -214,11 +214,11 @@ func TestMTLSCurrentRiskReaderReadsFreshExactTenantBoundEvidence(t *testing.T) {
 			return
 		}
 		if request != (riskReaderTestRequest{
-			SchemaVersion: "engageguard.risk-read-request.v1",
-			TenantID: riskReaderTenant,
-			OperationID: riskReaderOperation,
-			ActionHash: riskReaderActionHash,
-			PolicyVersion: riskReaderPolicyVersion,
+			SchemaVersion:    "engageguard.risk-read-request.v1",
+			TenantID:         riskReaderTenant,
+			OperationID:      riskReaderOperation,
+			ActionHash:       riskReaderActionHash,
+			PolicyVersion:    riskReaderPolicyVersion,
 			ExpectedRevision: riskReaderRevision,
 		}) {
 			t.Errorf("unexpected risk request: %+v", request)
@@ -232,16 +232,16 @@ func TestMTLSCurrentRiskReaderReadsFreshExactTenantBoundEvidence(t *testing.T) {
 
 	got, err := reader.ReadCurrentRisk(context.Background(), riskReaderBinding(), riskReaderRevision)
 	want := RiskEvidence{
-		Binding: riskReaderBinding(),
-		DecisionID: receipt.DecisionID,
-		Revision: receipt.Revision,
-		PolicyDigest: receipt.PolicyDigest,
-		EvidenceDigest: receipt.EvidenceDigest,
+		Binding:         riskReaderBinding(),
+		DecisionID:      receipt.DecisionID,
+		Revision:        receipt.Revision,
+		PolicyDigest:    receipt.PolicyDigest,
+		EvidenceDigest:  receipt.EvidenceDigest,
 		RevocationEpoch: receipt.RevocationEpoch,
-		Status: receipt.Status,
-		Revoked: receipt.Revoked,
-		IssuedAt: receipt.IssuedAt,
-		ValidUntil: receipt.ExpiresAt,
+		Status:          receipt.Status,
+		Revoked:         receipt.Revoked,
+		IssuedAt:        receipt.IssuedAt,
+		ValidUntil:      receipt.ExpiresAt,
 	}
 	if err != nil || got != want {
 		t.Fatalf("current risk evidence = %+v, %v; want %+v", got, err, want)
@@ -273,7 +273,7 @@ func TestMTLSCurrentRiskReaderFailsClosedOnDecisionDriftAndRevocation(t *testing
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	base := riskReaderValidReceipt(now)
 	cases := []struct {
-		name string
+		name   string
 		change func(*riskReaderTestReceipt)
 	}{
 		{"tenant drift", func(r *riskReaderTestReceipt) { r.TenantID = "tenant-b" }},
@@ -312,10 +312,10 @@ func TestMTLSCurrentRiskReaderClassifiesSourceStatusAndMalformedReceipts(t *test
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name string
+		name   string
 		status int
-		body string
-		want error
+		body   string
+		want   error
 	}{
 		{"source denied", http.StatusForbidden, "", ErrDenied},
 		{"source missing decision", http.StatusNotFound, "", ErrDenied},
@@ -365,12 +365,12 @@ func TestMTLSCurrentRiskReaderPinsBothWorkloadIdentitiesAndCertificatePurposes(t
 	t.Run("client identity mismatch", func(t *testing.T) {
 		srv, roots, cert := riskReaderTestServer(t, riskReaderServerSPIFFE, x509.ExtKeyUsageServerAuth, handler)
 		_, err := NewMTLSCurrentRiskReader(RiskReaderConfig{
-			Origin: srv.URL,
+			Origin:               srv.URL,
 			ExpectedServerSPIFFE: riskReaderServerSPIFFE,
 			ExpectedClientSPIFFE: "spiffe://platform.example/ns/tenant-b/sa/guard-risk-reader",
-			TenantID: riskReaderTenant,
-			Roots: roots,
-			Credential: cert,
+			TenantID:             riskReaderTenant,
+			Roots:                roots,
+			Credential:           cert,
 		})
 		if err == nil {
 			t.Fatal("client certificate mapped to another tenant accepted")
@@ -386,12 +386,12 @@ func TestMTLSCurrentRiskReaderPinsBothWorkloadIdentitiesAndCertificatePurposes(t
 		srv.StartTLS()
 		t.Cleanup(srv.Close)
 		_, err := NewMTLSCurrentRiskReader(RiskReaderConfig{
-			Origin: srv.URL,
+			Origin:               srv.URL,
 			ExpectedServerSPIFFE: riskReaderServerSPIFFE,
 			ExpectedClientSPIFFE: riskReaderClientSPIFFE,
-			TenantID: riskReaderTenant,
-			Roots: roots,
-			Credential: cert,
+			TenantID:             riskReaderTenant,
+			Roots:                roots,
+			Credential:           cert,
 		})
 		if err == nil {
 			t.Fatal("client certificate without ClientAuth accepted")

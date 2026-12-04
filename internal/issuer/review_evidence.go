@@ -36,16 +36,16 @@ type ApprovalEvidence struct {
 // revocation epoch make the decision's provenance and current validity
 // independently auditable by the issuer.
 type RiskEvidence struct {
-	Binding        ReviewBinding
-	DecisionID     string
-	Revision       string
-	PolicyDigest   string
-	EvidenceDigest string
+	Binding         ReviewBinding
+	DecisionID      string
+	Revision        string
+	PolicyDigest    string
+	EvidenceDigest  string
 	RevocationEpoch uint64
-	Status         string
-	Revoked        bool
-	IssuedAt       time.Time
-	ValidUntil     time.Time
+	Status          string
+	Revoked         bool
+	IssuedAt        time.Time
+	ValidUntil      time.Time
 }
 
 // reviewSummary is not an authorization or Permit. It carries only the

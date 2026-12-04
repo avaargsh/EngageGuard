@@ -6,8 +6,8 @@ import (
 	"crypto"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"mime"
@@ -31,12 +31,12 @@ const (
 // The Risk Authority must independently map that exact client SPIFFE ID to the
 // same tenant; request JSON is never an identity credential.
 type RiskReaderConfig struct {
-	Origin              string
+	Origin               string
 	ExpectedServerSPIFFE string
 	ExpectedClientSPIFFE string
-	TenantID            string
-	Roots               *x509.CertPool
-	Credential          tls.Certificate
+	TenantID             string
+	Roots                *x509.CertPool
+	Credential           tls.Certificate
 }
 
 // MTLSCurrentRiskReader is a fresh, tenant-scoped read-only adapter for the
@@ -207,11 +207,11 @@ func (r *MTLSCurrentRiskReader) ReadCurrentRisk(
 		return zero, ErrDenied
 	}
 	payload := riskReadRequest{
-		SchemaVersion: riskReadRequestSchema,
-		TenantID: binding.TenantID,
-		OperationID: binding.OperationID,
-		ActionHash: binding.ActionHash,
-		PolicyVersion: binding.PolicyVersion,
+		SchemaVersion:    riskReadRequestSchema,
+		TenantID:         binding.TenantID,
+		OperationID:      binding.OperationID,
+		ActionHash:       binding.ActionHash,
+		PolicyVersion:    binding.PolicyVersion,
 		ExpectedRevision: expectedRevision,
 	}
 	raw, err := json.Marshal(payload)
@@ -264,16 +264,16 @@ func (r *MTLSCurrentRiskReader) ReadCurrentRisk(
 		return zero, ErrDenied
 	}
 	return RiskEvidence{
-		Binding: binding,
-		DecisionID: receipt.DecisionID,
-		Revision: receipt.Revision,
-		PolicyDigest: receipt.PolicyDigest,
-		EvidenceDigest: receipt.EvidenceDigest,
+		Binding:         binding,
+		DecisionID:      receipt.DecisionID,
+		Revision:        receipt.Revision,
+		PolicyDigest:    receipt.PolicyDigest,
+		EvidenceDigest:  receipt.EvidenceDigest,
 		RevocationEpoch: receipt.RevocationEpoch,
-		Status: receipt.Status,
-		Revoked: receipt.Revoked,
-		IssuedAt: receipt.IssuedAt.UTC(),
-		ValidUntil: receipt.ExpiresAt.UTC(),
+		Status:          receipt.Status,
+		Revoked:         receipt.Revoked,
+		IssuedAt:        receipt.IssuedAt.UTC(),
+		ValidUntil:      receipt.ExpiresAt.UTC(),
 	}, nil
 }
 
