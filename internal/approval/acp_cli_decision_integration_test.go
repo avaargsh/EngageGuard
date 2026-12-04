@@ -225,6 +225,9 @@ func TestACPApprovalDecisionCLI(t *testing.T) {
 	}
 	mu.Unlock()
 	t.Log("ACP_APPROVAL_DECISION_CLI_REPLAY_PASS same_decision_id=true same_revision=true dispatch=false")
+	if authority.permission != DecidePermission || authority.p.ActorID != "alice" {
+		t.Fatalf("Guard did not resolve the authenticated reviewer decision permission: %+v", authority)
+	}
 
 	// A changed outcome with the same decision ID is not a retry of the same
 	// intent and must conflict without appending a second decision event.
@@ -236,7 +239,7 @@ func TestACPApprovalDecisionCLI(t *testing.T) {
 
 	// A valid certificate with an unmapped reviewer identity cannot decide.
 	stdout, stderr, err = invoke(unknownReviewerCert, approvalDecisionUnknownReviewer, "decision-unauthorized", "APPROVED")
-	if err == nil || !bytes.Contains(stderr, []byte("unauthenticated")) || len(stdout) != 0 {
+	if err == nil || !bytes.Contains(stderr, []byte("reviewer identity unavailable")) || len(stdout) != 0 {
 		t.Fatalf("unmapped reviewer was accepted: err=%v stderr=%s stdout=%s", err, stderr, stdout)
 	}
 	current, err := reader.Get(ctx, binding, pending.ID)
