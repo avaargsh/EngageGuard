@@ -278,10 +278,12 @@ func (h *reviewerActionEvidenceHandler) ServeHTTP(w http.ResponseWriter, r *http
 		return
 	}
 	mediaType, params, err := mime.ParseMediaType(contentTypes[0])
-	if err != nil || mediaType != "application/json" || len(params) != 0 ||
-		len(r.Header.Values("Content-Encoding")) != 0 ||
-		len(r.Header.Values("Authorization")) != 0 {
-		http.Error(w, "unsupported authority request headers", http.StatusUnsupportedMediaType)
+	if err != nil || mediaType != "application/json" || len(params) != 0 {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+	if len(r.Header.Values("Content-Encoding")) != 0 || len(r.Header.Values("Authorization")) != 0 {
+		http.Error(w, "unsupported authority request headers", http.StatusBadRequest)
 		return
 	}
 	if r.Body == nil {
