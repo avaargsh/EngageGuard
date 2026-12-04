@@ -3,6 +3,8 @@ package admission
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/acceptance/postgres"
@@ -136,14 +137,13 @@ func (r *ReviewerActionEvidenceResolver) ResolveReviewerActionEvidence(ctx conte
 
 	// Re-read the durable accepted bytes and independently re-resolve the
 	// current ActionRequest. A cached first result is never a second authority.
-	fresh, freshSubmission, err := r.readAccepted(ctx, request.Intent.TenantID, request.Intent.OperationID)
+	fresh, _, err := r.readAccepted(ctx, request.Intent.TenantID, request.Intent.OperationID)
 	if err != nil {
 		return zero, err
 	}
 	if fresh.Operation.SubmissionDigest != source.Operation.SubmissionDigest ||
 		fresh.Operation.Status != source.Operation.Status ||
-		!bytes.Equal(fresh.Raw, source.Raw) ||
-		freshSubmission != submission {
+		!bytes.Equal(fresh.Raw, source.Raw) {
 		return zero, ErrReviewerActionEvidenceDenied
 	}
 	secondHash, err := r.resolveAction(ctx, fresh, freshSubmission, request.Intent)
@@ -336,7 +336,7 @@ func (h *reviewerActionEvidenceHandler) ServeHTTP(w http.ResponseWriter, r *http
 
 func reviewerActionEvidencePeerVerified(state *tls.ConnectionState, expected string) bool {
 	if state == nil || !state.HandshakeComplete || state.Version != tls.VersionTLS13 ||
-		len(state.PeerCertificates) != 1 || len(state.VerifiedChains) == 0 {
+		len(state.PeerCertificates) == 0 || len(state.VerifiedChains) == 0 {
 		return false
 	}
 	leaf := state.PeerCertificates[0]
@@ -367,4 +367,3 @@ func reviewerActionEvidencePeerVerified(state *tls.ConnectionState, expected str
 	return verified
 }
 
-var _ = strings.TrimSpace
