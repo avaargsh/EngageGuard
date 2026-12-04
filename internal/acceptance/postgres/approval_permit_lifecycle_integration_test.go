@@ -153,6 +153,13 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 			if err := store.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); err != nil {
 				t.Fatal(err)
 			}
+			strict, err := NewApprovalBoundPreEffectLedger(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); err != nil {
+				t.Fatalf("active approval-bound preflight: %v", err)
+			}
 			assertCounts(1, 1, 1, 2)
 
 			if phase == "revoked" {
@@ -162,6 +169,15 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 					t.Fatal(err)
 				}
 				assertDenied()
+				// A committed approval revocation must block the strict reader
+				// even before any separate Permit revocation is recorded.
+				if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, ErrPreEffectBlocked) {
+					t.Fatalf("approval revocation failed to fence preflight: %v", err)
+				}
+				var revoked bool
+				if err := db.QueryRowContext(ctx, "SELECT revoked_at IS NOT NULL FROM guard_permits WHERE permit_id=$1::uuid", permit.PermitID).Scan(&revoked); err != nil || revoked {
+					t.Fatalf("strict read unexpectedly changed Permit revocation: %t %v", revoked, err)
+				}
 				// Approval revocation and Permit revocation are distinct.
 				// Exercise the existing internal Permit revocation primitive,
 				// not an invented automatic distributed revocation mechanism.
@@ -178,6 +194,9 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 				assertDenied()
 				assertCounts(1, 1, 1, 2)
 			}
+			if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, ErrPreEffectBlocked) {
+				t.Fatalf("inactive approval-bound preflight: %v", err)
+			}
 			if got, err := reader.GetEffectiveApproved(ctx, binding, id); !errors.Is(err, approval.ErrInactive) || got != (approval.Record{}) {
 				t.Fatalf("inactive approval remained effective: %+v %v", got, err)
 			}
@@ -189,5 +208,29 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 				t.Fatalf("historical approval was lost or rewritten: %+v %v", historical, err)
 			}
 		})
+	}
+}
+
+func TestApprovalBoundPreEffectRejectsMissingApproval(t *testing.T) {
+	store, _ := integrationStore(t)
+	ctx := context.Background()
+	service, _, resolved := acceptedPermitIssuer(t, store)
+	permit, err := service.Issue(ctx, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := store.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); err != nil {
+		t.Fatal(err)
+	}
+	strict, err := NewApprovalBoundPreEffectLedger(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); !errors.Is(err, ErrPreEffectBlocked) {
+		t.Fatalf("missing approval accepted by strict preflight: %v", err)
 	}
 }

@@ -69,10 +69,11 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$GUARD_PG_DSN"
-          go test -race -count=1 -v ./internal/acceptance/postgres -run '^TestApprovalBoundPermitLifecycle$' | tee "$RUNNER_TEMP/approval-permit.log"
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^(TestApprovalBoundPermitLifecycle|TestApprovalBoundPreEffectRejectsMissingApproval)$' | tee "$RUNNER_TEMP/approval-permit.log"
           for phase in revoked expired; do
             grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/$phase (" "$RUNNER_TEMP/approval-permit.log"
           done
+          grep -F -- '--- PASS: TestApprovalBoundPreEffectRejectsMissingApproval (' "$RUNNER_TEMP/approval-permit.log"
       - run: go vet ./...
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
