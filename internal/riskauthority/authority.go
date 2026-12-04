@@ -391,6 +391,11 @@ func NewHandler(service *Service) http.Handler {
 			w.Header().Set("Allow", http.MethodPost)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return
 		}
+		if r.TLS == nil || !r.TLS.HandshakeComplete || r.TLS.Version != tls.VersionTLS13 || len(r.TLS.VerifiedChains) == 0 {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "verified mutual TLS required", http.StatusUnauthorized)
+			return
+		}
 		identity, err := requestIdentity(r, service.cfg.TrustDomain)
 		if err != nil { writeError(w, ErrDenied); return }
 		if r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Content-Encoding") != "" {
@@ -428,7 +433,7 @@ func NewHandler(service *Service) http.Handler {
 func requestIdentity(r *http.Request, trustDomain string) (WorkloadIdentity,error) {
 	var zero WorkloadIdentity
 	if r == nil || r.TLS == nil || !r.TLS.HandshakeComplete || r.TLS.Version != tls.VersionTLS13 ||
-		len(r.TLS.VerifiedChains)==0 || len(r.TLS.PeerCertificates)!=1 { return zero,ErrDenied }
+		len(r.TLS.VerifiedChains)==0 || len(r.TLS.PeerCertificates)==0 { return zero,ErrDenied }
 	leaf:=r.TLS.PeerCertificates[0]
 	if leaf==nil || leaf.IsCA || len(leaf.URIs)!=1 || leaf.URIs[0]==nil ||
 		leaf.KeyUsage&x509.KeyUsageDigitalSignature==0 { return zero,ErrDenied }
@@ -615,7 +620,7 @@ func verifyRiskCatalog(ctx context.Context,tx riskCatalogTx,schema,quoted string
 	err=tx.QueryRowContext(ctx,`SELECT count(*) FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
 		JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND NOT t.tgisinternal
 		AND t.tgname IN ('risk_policy_immutable','risk_decision_immutable','risk_revocation_immutable','risk_migration_immutable')
-		AND t.tgenabled='A'`,schema).Scan(&triggers)
+		AND t.tgenabled IN ('O','A')`,schema).Scan(&triggers)
 	if err!=nil || triggers!=4 { return fmt.Errorf("%w: expected four append-only triggers: %v",ErrSchemaDrift,err) }
 	var functionOK bool
 	err=tx.QueryRowContext(ctx,`SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
