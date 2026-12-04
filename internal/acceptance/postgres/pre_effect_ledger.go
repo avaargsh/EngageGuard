@@ -47,7 +47,7 @@ func (s *Store) InspectPreEffectLedger(
 		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
 		ActionHash: hash, ToolBindingDigest: resolved.ToolBindingDigest,
 		Audience: resolved.Audience, PolicyVersion: resolved.PolicyVersion,
-	})
+	}, false)
 }
 
 // InspectResolvedPreEffectLedger rechecks the exact ActionRequest v1 claim
@@ -56,6 +56,12 @@ func (s *Store) InspectPreEffectLedger(
 func (s *Store) InspectResolvedPreEffectLedger(
 	ctx context.Context, permitID, attemptID string, resolved action.ActionRequest,
 ) error {
+	return s.inspectResolvedPreEffectLedger(ctx, permitID, attemptID, resolved, false)
+}
+
+func (s *Store) inspectResolvedPreEffectLedger(
+	ctx context.Context, permitID, attemptID string, resolved action.ActionRequest, requireApproval bool,
+) error {
 	if s == nil || s.db == nil || ctx == nil {
 		return ErrPreEffectUnavailable
 	}
@@ -63,9 +69,17 @@ func (s *Store) InspectResolvedPreEffectLedger(
 	if err != nil {
 		return ErrPreEffectBlocked
 	}
+	var sandboxAttempt string
+	if resolved.Capability.ID == action.SandboxOCIStartCapability {
+		binding, err := resolved.OCIStartBinding()
+		if err != nil {
+			return ErrPreEffectBlocked
+		}
+		sandboxAttempt = binding.RuntimeAttemptID
+	}
 	return s.inspectPreEffectLedger(ctx, permitID, attemptID, permitClaimBinding{
 		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
-		RunID: resolved.RunID, DecisionID: resolved.DecisionID,
+		RunID: resolved.RunID, RuntimeAttemptID: sandboxAttempt, DecisionID: resolved.DecisionID,
 		PlanID: resolved.PlanID, PlanHash: resolved.PlanHash, StepID: resolved.StepID,
 		CapabilityID: resolved.Capability.ID, CapabilityVersion: resolved.Capability.Version,
 		CapabilityContractSHA256: resolved.Capability.ContractSHA256,
@@ -73,11 +87,11 @@ func (s *Store) InspectResolvedPreEffectLedger(
 		ActionHash:               hash, ToolBindingDigest: resolved.ToolBindingDigest,
 		Audience: resolved.Audience, PolicyVersion: resolved.PolicyVersion,
 		RequireActionRequestV1: true,
-	})
+	}, requireApproval)
 }
 
 func (s *Store) inspectPreEffectLedger(
-	ctx context.Context, permitID, attemptID string, binding permitClaimBinding,
+	ctx context.Context, permitID, attemptID string, binding permitClaimBinding, requireApproval bool,
 ) error {
 	if !validDispatchUUID(permitID) || !validDispatchUUID(attemptID) ||
 		!validDispatchUUID(binding.OperationID) ||
@@ -118,10 +132,22 @@ func (s *Store) inspectPreEffectLedger(
 			    AND e.plan_hash=$12 AND e.step_id=$13 AND e.capability_id=$14
 			    AND e.capability_version=$15 AND e.capability_contract_sha256=$16
 			    AND e.resource_ref=$17
+			    AND ($18::text='' OR e.runtime_attempt_id=$18)
 		  )`
 		args = append(args, binding.RunID, binding.DecisionID, binding.PlanID,
 			binding.PlanHash, binding.StepID, binding.CapabilityID,
-			binding.CapabilityVersion, binding.CapabilityContractSHA256, binding.ResourceRef)
+			binding.CapabilityVersion, binding.CapabilityContractSHA256, binding.ResourceRef, binding.RuntimeAttemptID)
+	}
+
+	approvalClause := ""
+	if requireApproval {
+		if !binding.RequireActionRequestV1 {
+			return ErrPreEffectBlocked
+		}
+		approvalClause, err = s.approvalPreEffectClause(ctx, tx)
+		if err != nil {
+			return err
+		}
 	}
 
 	var complete bool
@@ -158,7 +184,7 @@ func (s *Store) inspectPreEffectLedger(
 				    AND a.action_hash=p.action_hash
 				    AND a.event_type='guard.operation.dispatching.v1'
 			  )
-		`+authorityClause+`
+		`+authorityClause+approvalClause+`
 		)
 	`, args...).
 		Scan(&complete)

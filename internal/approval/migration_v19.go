@@ -27,6 +27,18 @@ func ApplyMigrationV19(ctx context.Context, tx *sql.Tx, schema string, install b
 			}
 		}
 	}
+	return VerifyApprovalLedgerCatalog(ctx, tx, schema)
+}
+
+// VerifyApprovalLedgerCatalog attests the existing approval relation and its
+// ownership in the caller's transaction. It grants no permission and cannot
+// protect a later effect from concurrent privileged changes.
+func VerifyApprovalLedgerCatalog(ctx context.Context, tx *sql.Tx, schema string) error {
+	if ctx == nil || tx == nil || !schemaName.MatchString(schema) ||
+		strings.HasPrefix(schema, "pg_") || schema == "information_schema" {
+		return ErrInvalid
+	}
+	quoted := "\"" + schema + "\""
 	if err := verifyApprovalCatalog(ctx, tx, schema, quoted+".guard_approval_events"); err != nil {
 		return err
 	}

@@ -96,6 +96,11 @@ func (a ActionRequest) Validate() error {
 	if err != nil {
 		return fmt.Errorf("invalid resolved ActionRequest arguments: %w", err)
 	}
+	if a.Capability.ID == SandboxOCIStartCapability {
+		if _, err := parseOCIStartBinding(a, canonical); err != nil {
+			return err
+		}
+	}
 	if a.Capability.ID == "workspace.write" {
 		if err := validateWorkspaceWriteArguments(canonical); err != nil {
 			return err

@@ -61,6 +61,20 @@ jobs:
           grep -F -- '--- PASS: TestReviewServiceIdentityPostflight (' "$RUNNER_TEMP/approval-postflight.log"
           grep -F -- '--- PASS: TestPostgresApprovalIndependentPools/identity_postflight_before_decision' "$RUNNER_TEMP/approval-postflight.log"
           grep -F -- '--- PASS: TestPostgresApprovalIndependentPools/identity_postflight_before_revocation' "$RUNNER_TEMP/approval-postflight.log"
+          for phase in effective_pending effective_approved effective_revoked; do
+            grep -F -- "--- PASS: TestPostgresApprovalIndependentPools/$phase (" "$RUNNER_TEMP/approval-postflight.log"
+          done
+      - name: Require real PostgreSQL approval-bound Permit lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$GUARD_PG_DSN"
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^(TestApprovalBoundPermitLifecycle|TestApprovalBoundPreEffectRejectsMissingApproval)$' | tee "$RUNNER_TEMP/approval-permit.log"
+          for phase in revoked expired; do
+            grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/$phase (" "$RUNNER_TEMP/approval-permit.log"
+          done
+          grep -F -- '--- PASS: TestApprovalBoundPreEffectRejectsMissingApproval (' "$RUNNER_TEMP/approval-permit.log"
+          grep -F -- '--- PASS: TestApprovalBoundPermitLifecycle/revoked/mtls_gate_revocation_between_reads (' "$RUNNER_TEMP/approval-permit.log"
       - run: go vet ./...
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
