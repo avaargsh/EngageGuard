@@ -1,0 +1,216 @@
+package admission
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/avaargsh/EngageGuard/internal/acceptance/postgres"
+	"github.com/avaargsh/EngageGuard/internal/action"
+)
+
+const reviewerEvidenceTestPeer = "spiffe://reviewer.test/ns/acp/sa/authority"
+
+func reviewerActionEvidenceFixture(t *testing.T) (ReviewerActionEvidenceRequest, *reviewAcceptedStub, *reviewResolvedStub) {
+	t.Helper()
+	ctx := context.Background()
+	submission := action.ActionSubmission{
+		SchemaVersion: "action-submission.v1",
+		RunID: "run", DecisionID: "decision", PlanID: "plan",
+		PlanHash: strings.Repeat("a", 64), StepID: "step",
+		Capability: action.ActionCapabilitySelector{ID: "sre.metrics.read", Version: "1.0.0"},
+		ResourceRef: "resource", Arguments: json.RawMessage(`{"name":"metric"}`),
+	}
+	raw, err := json.Marshal(submission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := action.SubmissionDigest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const operationID = "11111111-1111-4111-8111-111111111111"
+	accepted := &reviewAcceptedStub{value: postgres.AcceptedSubmission{
+		Operation: postgres.Operation{TenantID: "tenant-a", OperationID: operationID, Status: "ACCEPTED", SubmissionDigest: digest},
+		Raw: raw,
+	}}
+	resolved := action.ActionRequest{
+		SchemaVersion: "action-request.v1",
+		TenantID: "tenant-a", SubjectID: "subject", ActorID: "requester", WorkloadID: "runtime", AgentID: "agent",
+		RunID: submission.RunID, DecisionID: submission.DecisionID, PlanID: submission.PlanID,
+		PlanHash: submission.PlanHash, StepID: submission.StepID, OperationID: operationID,
+		Capability: action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: strings.Repeat("b", 64)},
+		ResourceRef: submission.ResourceRef, Arguments: submission.Arguments,
+		ToolBindingDigest: strings.Repeat("c", 64), PolicyVersion: "policy-v1", Audience: "executor",
+	}
+	hash, err := action.ActionHash(resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ReviewerActionEvidenceRequest{
+		SchemaVersion: ReviewerActionEvidenceSchema,
+		RequestID: "22222222-2222-4222-8222-222222222222",
+		Challenge: strings.Repeat("d", 32),
+		IssuerPrincipal: "issuer-1",
+		Intent: ReviewerActionEvidenceIntent{
+			TenantID: "tenant-a", ProjectID: "project-a", PrincipalID: "recipient-1", ClientID: "client-a",
+			OperationID: operationID, ActionHash: hash, Permission: "approval.decide",
+			PolicyRevision: "policy-v1", Command: "issue",
+			ExpiresAt: time.Now().UTC().Truncate(time.Microsecond).Add(5 * time.Minute),
+		},
+	}
+	_ = ctx
+	return request, accepted, &reviewResolvedStub{value: resolved}
+}
+
+func TestReviewerActionEvidenceResolverBindsAcceptedActionAndFreshSource(t *testing.T) {
+	request, accepted, resolved := reviewerActionEvidenceFixture(t)
+	resolver, err := NewReviewerActionEvidenceResolver(accepted, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	receipt, err := resolver.ResolveReviewerActionEvidence(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Status != "VERIFIED" || receipt.Request != request {
+		t.Fatalf("receipt did not bind the exact request: %+v", receipt)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(receipt.SourceDigest) {
+		t.Fatalf("invalid source digest: %q", receipt.SourceDigest)
+	}
+	if !receipt.ExpiresAt.After(before) || receipt.ExpiresAt.After(before.Add(2*time.Minute)) {
+		t.Fatalf("evidence expiry outside short freshness window: %s", receipt.ExpiresAt)
+	}
+	if resolved.calls != 2 {
+		t.Fatalf("action source must be re-resolved after the first read, calls=%d", resolved.calls)
+	}
+}
+
+func TestReviewerActionEvidenceResolverRejectsUnboundOrStaleEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*ReviewerActionEvidenceRequest, *reviewAcceptedStub, *reviewResolvedStub)
+		want   error
+	}{
+		{"wrong tenant", func(q *ReviewerActionEvidenceRequest, _, _ *reviewResolvedStub) { q.Intent.TenantID = "tenant-b" }, ErrReviewerActionEvidenceDenied},
+		{"wrong action hash", func(q *ReviewerActionEvidenceRequest, _, _ *reviewResolvedStub) { q.Intent.ActionHash = strings.Repeat("e", 64) }, ErrReviewerActionEvidenceDenied},
+		{"wrong operation", func(q *ReviewerActionEvidenceRequest, _, _ *reviewResolvedStub) { q.Intent.OperationID = "33333333-3333-4333-8333-333333333333" }, ErrReviewerActionEvidenceDenied},
+		{"not accepted", func(_ *ReviewerActionEvidenceRequest, s *reviewAcceptedStub, _ *reviewResolvedStub) { s.value.Operation.Status = "PENDING" }, ErrReviewerActionEvidenceDenied},
+		{"corrupt accepted digest", func(_ *ReviewerActionEvidenceRequest, s *reviewAcceptedStub, _ *reviewResolvedStub) { s.value.Operation.SubmissionDigest = strings.Repeat("0", 64) }, ErrReviewerActionEvidenceDenied},
+		{"resolved action drift", func(_ *ReviewerActionEvidenceRequest, _, r *reviewResolvedStub) { r.drift = true }, ErrReviewerActionEvidenceDenied},
+		{"resolver unavailable", func(_ *ReviewerActionEvidenceRequest, _, r *reviewResolvedStub) { r.err = errors.New("source unavailable") }, ErrReviewerActionEvidenceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, accepted, resolved := reviewerActionEvidenceFixture(t)
+			tc.change(&request, accepted, resolved)
+			resolver, err := NewReviewerActionEvidenceResolver(accepted, resolved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := resolver.ResolveReviewerActionEvidence(context.Background(), request); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func reviewerActionEvidenceTLS(peer string) *tls.ConnectionState {
+	uri, _ := url.Parse(peer)
+	now := time.Now()
+	leaf := &x509.Certificate{
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute),
+		KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		URIs: []*url.URL{uri},
+	}
+	root := &x509.Certificate{IsCA: true}
+	return &tls.ConnectionState{
+		HandshakeComplete: true, Version: tls.VersionTLS13,
+		PeerCertificates: []*x509.Certificate{leaf},
+		VerifiedChains: [][]*x509.Certificate{{leaf, root}},
+	}
+}
+
+func TestReviewerActionEvidenceHandlerRequiresPinnedACPIdentityAndCanonicalRequest(t *testing.T) {
+	request, accepted, resolved := reviewerActionEvidenceFixture(t)
+	resolver, err := NewReviewerActionEvidenceResolver(accepted, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewReviewerActionEvidenceHandler(resolver, reviewerEvidenceTestPeer, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(peer string, body []byte, method, target string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, target, strings.NewReader(string(body)))
+		req.TLS = reviewerActionEvidenceTLS(peer)
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+	valid := call(reviewerEvidenceTestPeer, raw, http.MethodPost, ReviewerActionEvidencePath, map[string]string{"Content-Type": "application/json"})
+	if valid.Code != http.StatusOK {
+		t.Fatalf("valid pinned mTLS request rejected: status=%d body=%s", valid.Code, valid.Body.String())
+	}
+	wrongPeer := call("spiffe://reviewer.test/ns/acp/sa/other", raw, http.MethodPost, ReviewerActionEvidencePath, map[string]string{"Content-Type": "application/json"})
+	if wrongPeer.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong ACP workload identity accepted: %d", wrongPeer.Code)
+	}
+	noncanonical := call(reviewerEvidenceTestPeer, append([]byte(" "), raw...), http.MethodPost, ReviewerActionEvidencePath, map[string]string{"Content-Type": "application/json"})
+	if noncanonical.Code != http.StatusBadRequest {
+		t.Fatalf("noncanonical JSON accepted: %d", noncanonical.Code)
+	}
+	forbiddenHeader := call(reviewerEvidenceTestPeer, raw, http.MethodPost, ReviewerActionEvidencePath, map[string]string{
+		"Content-Type": "application/json", "Authorization": "Bearer caller-token",
+	})
+	if forbiddenHeader.Code != http.StatusBadRequest {
+		t.Fatalf("caller bearer token accepted on mTLS authority route: %d", forbiddenHeader.Code)
+	}
+	wrongPath := call(reviewerEvidenceTestPeer, raw, http.MethodPost, ReviewerActionEvidencePath+"?tenant=other", map[string]string{"Content-Type": "application/json"})
+	if wrongPath.Code != http.StatusNotFound {
+		t.Fatalf("query-bearing target accepted: %d", wrongPath.Code)
+	}
+	wrongMethod := call(reviewerEvidenceTestPeer, raw, http.MethodGet, ReviewerActionEvidencePath, map[string]string{"Content-Type": "application/json"})
+	if wrongMethod.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("non-POST request accepted: %d", wrongMethod.Code)
+	}
+}
+
+func TestReviewerActionEvidenceHandlerRejectsMissingTLSState(t *testing.T) {
+	request, accepted, resolved := reviewerActionEvidenceFixture(t)
+	resolver, err := NewReviewerActionEvidenceResolver(accepted, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewReviewerActionEvidenceHandler(resolver, reviewerEvidenceTestPeer, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(request)
+	req := httptest.NewRequest(http.MethodPost, ReviewerActionEvidencePath, strings.NewReader(string(raw)))
+	req.Header.Set("Content-Type", "application/json")
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("request without verified TLS was accepted: %d", res.Code)
+	}
+}
