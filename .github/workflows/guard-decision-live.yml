@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: avaargsh/agent-runtime
-          ref: 83d7c73628ac97d870240b5a825e40bccb4dd206
+          ref: 428585362fb5d15d165369fc635b561b73928672
           path: runtime-api
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -67,7 +67,7 @@ jobs:
         run: |
           test "$(git -C acp rev-parse HEAD)" = '424ca92d16c481aac61d5f00379b72d481a2ca18'
           test "$(git -C issuer-fixture rev-parse HEAD)" = '5b0109cbafcf659f2230f7a38fc560b8644332a9'
-          test "$(git -C runtime-api rev-parse HEAD)" = '83d7c73628ac97d870240b5a825e40bccb4dd206'
+          test "$(git -C runtime-api rev-parse HEAD)" = '428585362fb5d15d165369fc635b561b73928672'
           test "$(git -C decision rev-parse HEAD)" = 'cefa650c76576a53551482c4584786b0a79ef289'
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
           git -C guard rev-parse HEAD
@@ -77,6 +77,21 @@ jobs:
           cache: false
       - name: Verify patched toolchain
         run: test "$(go env GOVERSION)" = "go1.27.4"
+      - name: Apply exact test-only ACP Runtime current Attempt ACL fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=internal/runtimeinspect/live_runtime_decision_test.go
+          patch="$GITHUB_WORKSPACE/guard/testdata/interop/acp-runtime-current-attempt-select.patch"
+          test -z "$(git -C acp status --porcelain)"
+          test "$(git -C acp hash-object "$fixture")" = '9c65227e6cbc8d158599336300c694aec61ec4a1'
+          git -C acp apply --check "$patch"
+          git -C acp apply "$patch"
+          test "$(git -C acp diff --name-only)" = "$fixture"
+          test "$(git -C acp hash-object "$fixture")" = 'e4a7545d193fb7ddf8d54cc864bfe865331d0ee3'
+          git -C acp diff --check
+          # The checkout remains source-pinned; only the disposable test driver
+          # grants the new least-privilege SELECT and verifies its ACL.
       - name: Create separate authoritative databases
         env:
           PGPASSWORD: acp-test-only
@@ -128,7 +143,10 @@ jobs:
           ACP_RUNTIME_API_BIN: ${{ runner.temp }}/acp-runtime-api
           ACP_RUNTIME_TEMPORAL_TEST_BIN: ${{ runner.temp }}/runtime-temporal-acceptance
           PGTEST_DSN: postgres://postgres:acp-test-only@127.0.0.1:5432/acp_golden?sslmode=disable
-        run: bash ../issuer-fixture/scripts/test-real-oidc-admission.sh golden-path
+        run: |
+          set -euo pipefail
+          bash ../issuer-fixture/scripts/test-real-oidc-admission.sh golden-path | tee "$RUNNER_TEMP/same-run-live.log"
+          grep -F 'SAME_RUN_RUNTIME_CURRENT_ATTEMPT_ACL_PASS select=allowed write=denied' "$RUNNER_TEMP/same-run-live.log"
 
   reviewer-authority:
     runs-on: ubuntu-latest
