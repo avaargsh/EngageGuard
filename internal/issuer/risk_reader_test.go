@@ -128,7 +128,7 @@ func riskReaderTestLeaf(t *testing.T, ca *x509.Certificate, caKey ed25519.Privat
 		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
 		URIs:         []*url.URL{uri},
 	}
-	if usage == x509.ExtKeyUsageServerAuth {
+	if usage == x509.ExtKeyUsageServerAuth || usage == x509.ExtKeyUsageAny {
 		template.DNSNames = []string{"localhost"}
 		template.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
 	}
@@ -286,6 +286,7 @@ func TestMTLSCurrentRiskReaderFailsClosedOnDecisionDriftAndRevocation(t *testing
 		{"expired", func(r *riskReaderTestReceipt) { r.ExpiresAt = now }},
 		{"issued in future", func(r *riskReaderTestReceipt) { r.IssuedAt = now.Add(time.Minute) }},
 		{"revoked", func(r *riskReaderTestReceipt) { r.Revoked = true; r.RevocationEpoch++ }},
+		{"zero revocation epoch", func(r *riskReaderTestReceipt) { r.RevocationEpoch = 0 }},
 		{"denied", func(r *riskReaderTestReceipt) { r.Status = "DENY" }},
 		{"review required", func(r *riskReaderTestReceipt) { r.Status = "REVIEW_REQUIRED" }},
 	}
@@ -406,7 +407,6 @@ func TestMTLSCurrentRiskReaderDoesNotFollowRedirectsOrUseCanceledContexts(t *tes
 		http.Error(w, "redirect target reached", http.StatusInternalServerError)
 	}))
 	t.Cleanup(target.Close)
-	now := time.Now().UTC().Truncate(time.Microsecond)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
 	})
@@ -423,5 +423,4 @@ func TestMTLSCurrentRiskReaderDoesNotFollowRedirectsOrUseCanceledContexts(t *tes
 	if _, err := reader.ReadCurrentRisk(ctx, riskReaderBinding(), riskReaderRevision); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("canceled context accepted: %v", err)
 	}
-	_ = now
 }

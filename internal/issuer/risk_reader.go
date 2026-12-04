@@ -48,6 +48,8 @@ type MTLSCurrentRiskReader struct {
 	client *http.Client
 }
 
+var _ CurrentRiskReader = (*MTLSCurrentRiskReader)(nil)
+
 type riskReadRequest struct {
 	SchemaVersion    string `json:"schema_version"`
 	TenantID         string `json:"tenant_id"`
