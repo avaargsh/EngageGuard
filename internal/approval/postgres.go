@@ -147,3 +147,24 @@ func (p *Postgres) Create(ctx context.Context, b Binding, id, requester string, 
 func (p *Postgres) Get(ctx context.Context, b Binding, id string) (Record, error) {
 	return p.transact(ctx, b, id, func(tx ledgerTx) (Record, error) { return tx.current() })
 }
+
+// GetEffectiveApproved reads the exact current approval and samples PostgreSQL's
+// clock in the same attested transaction. Historical approval is not enough.
+// A successful observation is necessary only: it is not a Permit, does not
+// authorize an effect, and is not atomic with a subsequent issuance or dispatch.
+func (p *Postgres) GetEffectiveApproved(ctx context.Context, b Binding, id string) (Record, error) {
+	return p.transact(ctx, b, id, func(tx ledgerTx) (Record, error) {
+		r, err := tx.current()
+		if err != nil {
+			return Record{}, err
+		}
+		now, err := tx.clock()
+		if err != nil {
+			return Record{}, err
+		}
+		if !r.EffectiveApproved(now) {
+			return Record{}, ErrInactive
+		}
+		return r, nil
+	})
+}

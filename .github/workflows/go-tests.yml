@@ -61,6 +61,9 @@ jobs:
           grep -F -- '--- PASS: TestReviewServiceIdentityPostflight (' "$RUNNER_TEMP/approval-postflight.log"
           grep -F -- '--- PASS: TestPostgresApprovalIndependentPools/identity_postflight_before_decision' "$RUNNER_TEMP/approval-postflight.log"
           grep -F -- '--- PASS: TestPostgresApprovalIndependentPools/identity_postflight_before_revocation' "$RUNNER_TEMP/approval-postflight.log"
+          for phase in effective_pending effective_approved effective_revoked; do
+            grep -F -- "--- PASS: TestPostgresApprovalIndependentPools/$phase (" "$RUNNER_TEMP/approval-postflight.log"
+          done
       - run: go vet ./...
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
