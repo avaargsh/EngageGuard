@@ -75,6 +75,14 @@ jobs:
           done
           grep -F -- '--- PASS: TestApprovalBoundPreEffectRejectsMissingApproval (' "$RUNNER_TEMP/approval-permit.log"
           grep -F -- '--- PASS: TestApprovalBoundPermitLifecycle/revoked/mtls_gate_revocation_between_reads (' "$RUNNER_TEMP/approval-permit.log"
+      - name: Require reviewer action evidence postflight freshness
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v ./internal/admission -run '^TestReviewerActionEvidenceResolverPostflightFreshness$' | tee "$RUNNER_TEMP/reviewer-action-freshness.log"
+          for phase in expires_during_resolution expires_before_return clamp_to_intent clock_regresses postflight_clock_regresses revoke_has_no_intent_deadline; do
+            grep -F -- "--- PASS: TestReviewerActionEvidenceResolverPostflightFreshness/$phase (" "$RUNNER_TEMP/reviewer-action-freshness.log"
+          done
       - run: go vet ./...
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:

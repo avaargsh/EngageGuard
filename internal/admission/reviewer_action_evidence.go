@@ -121,6 +121,9 @@ func (r *ReviewerActionEvidenceResolver) ResolveReviewerActionEvidence(ctx conte
 		return zero, ErrReviewerActionEvidenceUnavailable
 	}
 	now := r.now().UTC()
+	if now.IsZero() {
+		return zero, ErrReviewerActionEvidenceUnavailable
+	}
 	if !validReviewerActionEvidenceRequest(request, now) {
 		return zero, ErrReviewerActionEvidenceDenied
 	}
@@ -170,8 +173,26 @@ func (r *ReviewerActionEvidenceResolver) ResolveReviewerActionEvidence(ctx conte
 	}
 	preimage := append([]byte("guard/reviewer-action-evidence/v1\x00"), raw...)
 	digest := sha256.Sum256(preimage)
-	expiresAt := r.now().UTC().Add(reviewerActionEvidenceTTL)
-	if ctx.Err() != nil || !expiresAt.After(r.now().UTC()) {
+	postflight := r.now().UTC()
+	if ctx.Err() != nil || postflight.Before(now) {
+		return zero, ErrReviewerActionEvidenceUnavailable
+	}
+	if !validReviewerActionEvidenceRequest(request, postflight) {
+		return zero, ErrReviewerActionEvidenceDenied
+	}
+	expiresAt := postflight.Add(reviewerActionEvidenceTTL)
+	// A verified issue receipt cannot outlive the intent it attests.
+	if request.Intent.Command == "issue" && request.Intent.ExpiresAt.Before(expiresAt) {
+		expiresAt = request.Intent.ExpiresAt
+	}
+	final := r.now().UTC()
+	if ctx.Err() != nil || final.Before(postflight) {
+		return zero, ErrReviewerActionEvidenceUnavailable
+	}
+	if !validReviewerActionEvidenceRequest(request, final) {
+		return zero, ErrReviewerActionEvidenceDenied
+	}
+	if !expiresAt.After(final) {
 		return zero, ErrReviewerActionEvidenceUnavailable
 	}
 	return ReviewerActionEvidenceReceipt{
