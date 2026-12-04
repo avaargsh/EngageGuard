@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/avaargsh/EngageGuard/internal/action"
+	"github.com/avaargsh/EngageGuard/internal/approval"
 )
 
 // ErrConflict indicates a tenant-scoped idempotency key was already accepted
@@ -113,7 +114,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	// The existing v1-v3 admission snapshot checksums are never repurposed.
 	// The experimental Permit v2-v5 sources are assigned new slots v4-v7.
 	checksums := []string{v1Checksum, v2Checksum, v3Checksum}
-	for _, source := range []string{permitClaimSchema, permitIdentitySchema, permitUnknownSchema, permitRevocationSchema, permitEvidenceFenceSchema, permitIdentityFenceSchema, permitCausalCommitSchema, permitCausalPinnedSchema, permitExpiryFenceSchema, permitInitialStateSchema, permitRevocationCausalSchema, permitUnknownCausalSchema, permitAuthorityEvidenceSchema, permitActionRequestEvidenceSchema, providerObservationSchema} {
+	for _, source := range []string{permitClaimSchema, permitIdentitySchema, permitUnknownSchema, permitRevocationSchema, permitEvidenceFenceSchema, permitIdentityFenceSchema, permitCausalCommitSchema, permitCausalPinnedSchema, permitExpiryFenceSchema, permitInitialStateSchema, permitRevocationCausalSchema, permitUnknownCausalSchema, permitAuthorityEvidenceSchema, permitActionRequestEvidenceSchema, providerObservationSchema, approval.MigrationSourceV19()} {
 		checksums = append(checksums, fmt.Sprintf("%x", sha256.Sum256([]byte(source))))
 	}
 	if len(applied) > len(checksums) {
@@ -187,6 +188,19 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	}
 	if err := applyPermitLedgerExtension(ctx, tx, len(applied)); err != nil {
 		return err
+	}
+	var approvalSchema string
+	if err := tx.QueryRowContext(ctx, "SELECT pg_catalog.current_schema()").Scan(&approvalSchema); err != nil {
+		return fmt.Errorf("resolve approval migration schema: %w", err)
+	}
+	if err := approval.ApplyMigrationV19(ctx, tx, approvalSchema, len(applied) < 19); err != nil {
+		return fmt.Errorf("%w: approval v19: %v", ErrSchemaDrift, err)
+	}
+	if len(applied) < 19 {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO guard_schema_migrations(version,checksum) VALUES ($1,$2)",
+			19, checksums[18]); err != nil {
+			return fmt.Errorf("record approval migration v19: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit Guard versioned schema migration: %w", err)

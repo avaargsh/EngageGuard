@@ -1,6 +1,7 @@
 package issuer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -197,7 +198,14 @@ func (s *Service) Issue(ctx context.Context, resolved action.ActionRequest) (Sco
 		sandboxAttempt = binding.RuntimeAttemptID
 	}
 
-	auth, err := s.authority.VerifyIssue(ctx, resolved)
+	// Isolate the canonical arguments from authority implementations on both reads.
+	resolved.Arguments = bytes.Clone(resolved.Arguments)
+	readAuthority := func() (Authorization, error) {
+		input := resolved
+		input.Arguments = bytes.Clone(resolved.Arguments)
+		return s.authority.VerifyIssue(ctx, input)
+	}
+	auth, err := readAuthority()
 	if err != nil {
 		if errors.Is(err, ErrDenied) || errors.Is(err, ErrConflict) {
 			return zero, fmt.Errorf("authority verification: %w", err)
@@ -282,6 +290,30 @@ func (s *Service) Issue(ctx context.Context, resolved action.ActionRequest) (Sco
 	if !permitIDRE.MatchString(persisted.PermitID) ||
 		!samePersistedPermit(draft.Values(), persisted.Values, postPersistNow, s.cfg.MaxTTL) {
 		return zero, fmt.Errorf("%w: ledger returned inconsistent Permit", ErrUnavailable)
+	}
+	// A committed row is historical evidence, not current authorization.
+	// Revalidate before returning it; never delete or rewrite the committed
+	// issuance on denial. The executor still needs an effect-time fence.
+	current, err := readAuthority()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return zero, fmt.Errorf("%w: context after authority postflight: %w", ErrUnavailable, ctxErr)
+	}
+	if err != nil {
+		if errors.Is(err, ErrDenied) || errors.Is(err, ErrConflict) {
+			return zero, fmt.Errorf("authority postflight: %w", err)
+		}
+		return zero, fmt.Errorf("%w: authority postflight: %w", ErrUnavailable, err)
+	}
+	finalNow := s.cfg.Now().UTC().Truncate(time.Microsecond)
+	if finalNow.Before(postPersistNow) {
+		return zero, fmt.Errorf("%w: issuer clock regressed during authority postflight", ErrUnavailable)
+	}
+	initialIdentity, currentIdentity := auth, current
+	initialIdentity.ValidUntil, currentIdentity.ValidUntil = time.Time{}, time.Time{}
+	if initialIdentity != currentIdentity ||
+		persisted.Values.ExpiresAt.After(current.ValidUntil) ||
+		!persisted.Values.ExpiresAt.After(finalNow) {
+		return zero, ErrDenied
 	}
 	return ScopedPermit{
 		PermitID: persisted.PermitID,
