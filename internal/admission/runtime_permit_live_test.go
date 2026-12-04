@@ -57,7 +57,7 @@ func (a liveRuntimePermitAuthority) VerifyIssue(ctx context.Context, resolved ac
 // revocation are fixtures. The endpoint only invokes the necessary-only gate.
 func liveRuntimePermitPreflight(t *testing.T, ctx context.Context, required func(string) string,
 	roots *x509.CertPool, ca []byte, runtime *RuntimeGuardExecutionAuthorityClient,
-	snapshot RuntimeExecutionAuthoritySnapshot) func(string) {
+	snapshot RuntimeExecutionAuthoritySnapshot) func(string, error, int) {
 	t.Helper()
 	cfg, err := pgx.ParseConfig(required("GUARD_RUNTIME_TEST_FIXTURE_DSN"))
 	if err != nil {
@@ -208,8 +208,10 @@ func liveRuntimePermitPreflight(t *testing.T, ctx context.Context, required func
 			w.WriteHeader(http.StatusNoContent)
 		case errors.Is(err, executorpep.ErrBlocked):
 			w.WriteHeader(http.StatusForbidden)
-		default:
+		case errors.Is(err, executorpep.ErrUnavailable):
 			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
 		}
 	}))
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots, Certificates: []tls.Certificate{load("GUARD_RUNTIME_PEP")}}
@@ -234,32 +236,45 @@ func liveRuntimePermitPreflight(t *testing.T, ctx context.Context, required func
 	}
 	counts := func() {
 		t.Helper()
-		var p, e, i, a, o, u int
+		var p, e, i, a, o, u, approvalEvents int
 		if err := independent.QueryRowContext(ctx, `SELECT
 			(SELECT count(*) FROM guard_permits),
 			(SELECT count(*) FROM guard_permit_authority_evidence),
 			(SELECT count(*) FROM guard_operation_intents),
 			(SELECT count(*) FROM guard_execution_audit),
 			(SELECT count(*) FROM guard_provider_observations),
-			(SELECT count(*) FROM guard_operation_unknown_events)`).Scan(&p, &e, &i, &a, &o, &u); err != nil || p != 1 || e != 1 || i != 1 || a != 1 || o != 0 || u != 0 {
-			t.Fatalf("Runtime-backed gate changed ledger: %d/%d/%d/%d/%d/%d err=%v", p, e, i, a, o, u, err)
+			(SELECT count(*) FROM guard_operation_unknown_events),
+			(SELECT count(*) FROM guard_approval_events)`).Scan(&p, &e, &i, &a, &o, &u, &approvalEvents); err != nil || p != 1 || e != 1 || i != 1 || a != 1 || o != 0 || u != 0 || approvalEvents != 2 {
+			t.Fatalf("Runtime-backed gate changed ledger: %d/%d/%d/%d/%d/%d approval_events=%d err=%v", p, e, i, a, o, u, approvalEvents, err)
 		}
 	}
 	check(http.StatusNoContent)
 	counts()
 	t.Log("GUARD_RUNTIME_PERMIT_GATE_PASS phase=active runtime=live decision_risk_executor_revocation=fixture permits=1 dispatch_audit=1 provider_observations=0 production=false")
-	return func(stage string) {
+	return func(stage string, wantErr error, wantStatus int) {
 		t.Helper()
 		// Local approval and pre-effect evidence remain valid. Only the
 		// independently read Runtime authority changed.
 		if err := strict.InspectResolvedPreEffectLedger(ctx, permit.PermitID, intent.AttemptID, resolved); err != nil {
 			t.Fatalf("%s changed local approval/claim: %v", stage, err)
 		}
-		if got, err := service.Issue(ctx, resolved); !errors.Is(err, issuer.ErrDenied) || got != (issuer.ScopedPermit{}) {
-			t.Fatalf("%s replay was not denied: %+v %v", stage, got, err)
+		got, err := service.Issue(ctx, resolved)
+		outcome := "denied"
+		switch {
+		case wantErr == nil:
+			// Restoration must return the original immutable receipt, not
+			// mint a second Permit or extend the old one's expiry.
+			if err != nil || got != permit {
+				t.Fatalf("%s changed original Permit: %+v %v", stage, got, err)
+			}
+			outcome = "original"
+		case !errors.Is(err, wantErr) || got != (issuer.ScopedPermit{}):
+			t.Fatalf("%s replay returned %+v err=%v, want %v and zero Permit", stage, got, err, wantErr)
+		case errors.Is(wantErr, issuer.ErrUnavailable):
+			outcome = "unavailable"
 		}
-		check(http.StatusForbidden)
+		check(wantStatus)
 		counts()
-		t.Logf("GUARD_RUNTIME_PERMIT_GATE_PASS phase=%s runtime=live replay=denied pep=denied approval=active permits=1 dispatch_audit=1 provider_observations=0 production=false", stage)
+		t.Logf("GUARD_RUNTIME_PERMIT_GATE_PASS phase=%s runtime=live replay=%s pep_status=%d approval=active permits=1 dispatch_audit=1 provider_observations=0 production=false", stage, outcome, wantStatus)
 	}
 }
