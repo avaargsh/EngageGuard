@@ -21,8 +21,8 @@ const (
 )
 
 // ApprovalEvidence and RiskEvidence are internal source records. They must be
-// obtained from independently authenticated, current Guard-owned authorities,
-// never decoded from an untrusted ActionSubmission.
+// obtained from independently authenticated, current authorities, never
+// decoded from an untrusted ActionSubmission.
 type ApprovalEvidence struct {
 	Binding    ReviewBinding
 	Reference  string
@@ -31,12 +31,21 @@ type ApprovalEvidence struct {
 	ValidUntil time.Time
 }
 
+// RiskEvidence is a source-authenticated immutable risk decision observation.
+// The revision identifies the source record; policy/evidence digests and the
+// revocation epoch make the decision's provenance and current validity
+// independently auditable by the issuer.
 type RiskEvidence struct {
-	Binding    ReviewBinding
-	Revision   string
-	Status     string
-	Revoked    bool
-	ValidUntil time.Time
+	Binding        ReviewBinding
+	DecisionID     string
+	Revision       string
+	PolicyDigest   string
+	EvidenceDigest string
+	RevocationEpoch uint64
+	Status         string
+	Revoked        bool
+	IssuedAt       time.Time
+	ValidUntil     time.Time
 }
 
 // reviewSummary is not an authorization or Permit. It carries only the
@@ -47,10 +56,9 @@ type reviewSummary struct {
 	ValidUntil   time.Time
 }
 
-// validateReviewEvidence checks record consistency only. It does not establish
-// source authenticity, freshness of a source read, or execution permission.
-// It is intentionally not wired into issuance until the live source adapters
-// and their independent acceptance are available.
+// validateReviewEvidence checks consistency and validity of the observations.
+// Source authenticity and freshness are established by the independently
+// authenticated readers; this function is not an execution permission.
 func validateReviewEvidence(resolved action.ActionRequest, approval ApprovalEvidence, risk RiskEvidence, now time.Time) (reviewSummary, error) {
 	hash, err := action.ActionHash(resolved)
 	if err != nil || now.IsZero() {
@@ -63,8 +71,12 @@ func validateReviewEvidence(resolved action.ActionRequest, approval ApprovalEvid
 	if approval.Binding != expected || risk.Binding != expected ||
 		approval.Status != ApprovalApproved || risk.Status != RiskAllowed ||
 		approval.Revoked || risk.Revoked ||
-		!validEvidence(approval.Reference) || !validEvidence(risk.Revision) ||
-		!approval.ValidUntil.After(now) || !risk.ValidUntil.After(now) {
+		!validEvidence(approval.Reference) || !validEvidence(risk.DecisionID) ||
+		!validEvidence(risk.Revision) || !validRiskDigest(risk.PolicyDigest) ||
+		!validRiskDigest(risk.EvidenceDigest) || risk.RevocationEpoch == 0 ||
+		risk.IssuedAt.IsZero() || risk.IssuedAt.After(now) ||
+		!approval.ValidUntil.After(now) || !risk.ValidUntil.After(now) ||
+		!risk.ValidUntil.After(risk.IssuedAt) {
 		return reviewSummary{}, ErrDenied
 	}
 	until := approval.ValidUntil

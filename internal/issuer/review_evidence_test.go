@@ -2,6 +2,7 @@ package issuer
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,7 +25,9 @@ func TestReviewEvidenceRequiresCurrentExplicitDecisions(t *testing.T) {
 		ValidUntil: now.Add(time.Minute),
 	}
 	risk := RiskEvidence{
-		Binding: binding, Revision: "risk-1", Status: RiskAllowed,
+		Binding: binding, DecisionID: "risk-decision-1", Revision: "risk-1",
+		PolicyDigest: strings.Repeat("a", 64), EvidenceDigest: strings.Repeat("b", 64),
+		RevocationEpoch: 1, Status: RiskAllowed, IssuedAt: now.Add(-time.Minute),
 		ValidUntil: now.Add(30 * time.Second),
 	}
 
@@ -52,7 +55,12 @@ func TestReviewEvidenceRequiresCurrentExplicitDecisions(t *testing.T) {
 		{"expired approval", func(a *ApprovalEvidence, _ *RiskEvidence) { a.ValidUntil = now }},
 		{"expired risk", func(_ *ApprovalEvidence, r *RiskEvidence) { r.ValidUntil = now }},
 		{"missing approval reference", func(a *ApprovalEvidence, _ *RiskEvidence) { a.Reference = "" }},
+		{"missing risk decision", func(_ *ApprovalEvidence, r *RiskEvidence) { r.DecisionID = "" }},
 		{"missing risk revision", func(_ *ApprovalEvidence, r *RiskEvidence) { r.Revision = "" }},
+		{"invalid policy digest", func(_ *ApprovalEvidence, r *RiskEvidence) { r.PolicyDigest = "bad" }},
+		{"invalid evidence digest", func(_ *ApprovalEvidence, r *RiskEvidence) { r.EvidenceDigest = "bad" }},
+		{"missing revocation epoch", func(_ *ApprovalEvidence, r *RiskEvidence) { r.RevocationEpoch = 0 }},
+		{"future risk issue time", func(_ *ApprovalEvidence, r *RiskEvidence) { r.IssuedAt = now.Add(time.Second) }},
 		{"approval binding mismatch", func(a *ApprovalEvidence, _ *RiskEvidence) { a.Binding.OperationID = "other" }},
 		{"risk binding mismatch", func(_ *ApprovalEvidence, r *RiskEvidence) { r.Binding.PolicyVersion = "other" }},
 	} {
