@@ -145,6 +145,11 @@ SQL
     sleep 1
   done
   [[ "$ready" == 1 ]]
+  # Separate executor and test-only PEP identities. No provider is wired.
+  issue pep "spiffe://platform.example/ns/guard/sa/pep-test" serverAuth 'IP:127.0.0.1,'
+  issue executor "spiffe://platform.example/ns/sandbox/sa/executor" clientAuth ''
+  export GUARD_RUNTIME_PEP_CERT="$root/pep.crt" GUARD_RUNTIME_PEP_KEY="$root/pep.key"
+  export GUARD_RUNTIME_EXECUTOR_CERT="$root/executor.crt" GUARD_RUNTIME_EXECUTOR_KEY="$root/executor.key"
   export GUARD_LIVE_RUNTIME_EXECUTION=1
 fi
 export GUARD_LIVE_RUNTIME_SAFETY=1
@@ -153,4 +158,9 @@ grep -Fq '=== RUN   TestLiveRuntimeRunSafetyAuthority' "$root/acceptance.log"
 grep -Fq -- '--- PASS: TestLiveRuntimeRunSafetyAuthority ' "$root/acceptance.log"
 if [[ "${GUARD_LIVE_RUNTIME_EXECUTION:-}" == 1 ]]; then
   grep -Fq 'actual pinned Runtime execution authority verified current Attempt/Turn and denied superseded Turn' "$root/acceptance.log"
+  grep -Fq 'GUARD_RUNTIME_PERMIT_GATE_PASS phase=active' "$root/acceptance.log"
+  grep -Fq 'GUARD_RUNTIME_PERMIT_GATE_PASS phase=authority_unavailable runtime=live replay=unavailable pep_status=503 approval=active permits=1 dispatch_audit=1 provider_observations=0 production=false' "$root/acceptance.log"
+  grep -Fq 'GUARD_RUNTIME_PERMIT_GATE_PASS phase=authority_restored runtime=live replay=original pep_status=204 approval=active permits=1 dispatch_audit=1 provider_observations=0 production=false' "$root/acceptance.log"
+  grep -Fq 'GUARD_RUNTIME_PERMIT_GATE_PASS phase=breaker_open runtime=live replay=denied pep_status=403 approval=active permits=1 dispatch_audit=1 provider_observations=0 production=false' "$root/acceptance.log"
+  grep -Fq 'GUARD_RUNTIME_PERMIT_GATE_PASS phase=run_cancelled runtime=live replay=denied pep_status=403 approval=active permits=1 dispatch_audit=1 provider_observations=0 production=false' "$root/acceptance.log"
 fi
