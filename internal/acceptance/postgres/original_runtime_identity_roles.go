@@ -32,7 +32,7 @@ func verifyOriginalIdentityRoleSeparationCandidate(ctx context.Context, writer, 
 			return err
 		}
 	}
-	return nil
+	return verifyOriginalIdentityExplicitACLCandidate(ctx, writer, schema, writerRole, readerRole)
 }
 
 func verifyOriginalIdentityRoleCandidate(ctx context.Context, pool *sql.DB, schema, role string, writer bool) error {
