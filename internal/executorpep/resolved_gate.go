@@ -11,12 +11,13 @@ import (
 	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/action"
+	"github.com/avaargsh/EngageGuard/internal/issuer"
 )
 
 // ResolvedLedger reads the exact v1 claim, immutable issuance evidence,
 // attempt and audit. A positive read is necessary, not a dispatch grant.
 type ResolvedLedger interface {
-	InspectResolvedPreEffectLedger(context.Context, string, string, action.ActionRequest) error
+	InspectResolvedPreEffectAuthority(context.Context, string, string, action.ActionRequest, issuer.Authorization) error
 }
 
 // ExecutorCredential is derived only from the transport-verified signed
@@ -41,9 +42,10 @@ var resolvedBindingDigestRE = regexp.MustCompile("^[0-9a-f]{64}$")
 // ResolvedLiveAuthority must independently re-read all current authorities,
 // including capability, approval and risk. The separate CredentialAuthority
 // must read exact executor credential and tool binding state.
-// An old Permit, SPIFFE name or caller-supplied ActionHash is not sufficient.
+// Return the complete current issuance authority identity, not an error-only
+// success. An old Permit or caller-supplied ActionHash is not sufficient.
 type ResolvedLiveAuthority interface {
-	VerifyResolvedCurrent(context.Context, ExecutorCredential, string, string, action.ActionRequest) error
+	VerifyResolvedCurrent(context.Context, ExecutorCredential, string, string, action.ActionRequest) (issuer.Authorization, error)
 }
 
 // ResolvedGate is a necessary-only preflight for ActionRequest v1.
@@ -148,6 +150,8 @@ func (g *ResolvedGate) Check(ctx context.Context, peer *tls.ConnectionState, per
 		}
 		return nil
 	}
+	var current issuer.Authorization
+	var authorityDeadline time.Time
 	if err := checkFresh(ctx, peer, g.binding.Binding,
 		func() error {
 			if !unchanged() {
@@ -156,13 +160,38 @@ func (g *ResolvedGate) Check(ctx context.Context, peer *tls.ConnectionState, per
 			if err := observeCredential(); err != nil {
 				return err
 			}
-			return g.live.VerifyResolvedCurrent(ctx, credential, permitID, attemptID, cloneResolved(resolved))
+			observed, err := g.live.VerifyResolvedCurrent(ctx, credential, permitID, attemptID, cloneResolved(resolved))
+			if err != nil {
+				return err
+			}
+			if ctx.Err() != nil {
+				return ErrUnavailable
+			}
+			now := time.Now()
+			if !observed.MatchesResolvedAction(resolved, now) {
+				return ErrLiveDenied
+			}
+			if authorityDeadline.IsZero() {
+				authorityDeadline = observed.ValidUntil
+			} else {
+				previousIdentity, observedIdentity := current, observed
+				previousIdentity.ValidUntil, observedIdentity.ValidUntil = time.Time{}, time.Time{}
+				if previousIdentity != observedIdentity || !now.Before(authorityDeadline) {
+					return ErrLiveDenied
+				}
+				if observed.ValidUntil.Before(authorityDeadline) {
+					authorityDeadline = observed.ValidUntil
+				}
+			}
+			current = observed
+			current.ValidUntil = authorityDeadline
+			return nil
 		},
 		func() error {
 			if !unchanged() {
 				return ErrBlocked
 			}
-			return g.ledger.InspectResolvedPreEffectLedger(ctx, permitID, attemptID, cloneResolved(resolved))
+			return g.ledger.InspectResolvedPreEffectAuthority(ctx, permitID, attemptID, cloneResolved(resolved), current)
 		}); err != nil {
 		return err
 	}
@@ -174,7 +203,8 @@ func (g *ResolvedGate) Check(ctx context.Context, peer *tls.ConnectionState, per
 		}
 		return fmt.Errorf("%w: credential authority unavailable: %w", ErrUnavailable, err)
 	}
-	if !unchanged() || !time.Now().Before(deadline) {
+	now := time.Now()
+	if !unchanged() || !now.Before(deadline) || !now.Before(authorityDeadline) {
 		return ErrBlocked
 	}
 	if err := ctx.Err(); err != nil {

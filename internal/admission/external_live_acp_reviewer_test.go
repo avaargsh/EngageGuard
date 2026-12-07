@@ -363,18 +363,18 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 		TrustRootSHA256: sha256.Sum256(root.Raw),
 	}
 	var liveReads atomic.Int32
-	live := liveReviewerExecutorAuthority(func(ctx context.Context, peer executorpep.ExecutorCredential, permitID, attemptID string, a action.ActionRequest) error {
+	currentSource, err := executorpep.NewIssuerLiveAuthority(reviewBound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := liveReviewerExecutorAuthority(func(ctx context.Context, peer executorpep.ExecutorCredential, permitID, attemptID string, a action.ActionRequest) (issuer.Authorization, error) {
 		liveReads.Add(1)
 		digest, err := action.ActionHash(a)
 		if err != nil || peer != expectedCredential || permitID != permit.PermitID ||
 			attemptID != intent.AttemptID || digest != hash {
-			return executorpep.ErrLiveDenied
+			return issuer.Authorization{}, executorpep.ErrLiveDenied
 		}
-		_, err = reviewBound.VerifyIssue(ctx, a)
-		if errors.Is(err, issuer.ErrDenied) {
-			return executorpep.ErrLiveDenied
-		}
-		return err
+		return currentSource.VerifyResolvedCurrent(ctx, peer, permitID, attemptID, a)
 	})
 	gate, err := executorpep.NewResolvedGate(executorpep.ResolvedBinding{
 		Binding: executorpep.Binding{
@@ -475,9 +475,9 @@ func (f liveReviewerPermitRisk) ReadCurrentRisk(context.Context, issuer.ReviewBi
 
 // Only supplied by this interop test; not an independently deployed live
 // authority or effect-time enforcement implementation.
-type liveReviewerExecutorAuthority func(context.Context, executorpep.ExecutorCredential, string, string, action.ActionRequest) error
+type liveReviewerExecutorAuthority func(context.Context, executorpep.ExecutorCredential, string, string, action.ActionRequest) (issuer.Authorization, error)
 
-func (f liveReviewerExecutorAuthority) VerifyResolvedCurrent(ctx context.Context, peer executorpep.ExecutorCredential, permitID, attemptID string, a action.ActionRequest) error {
+func (f liveReviewerExecutorAuthority) VerifyResolvedCurrent(ctx context.Context, peer executorpep.ExecutorCredential, permitID, attemptID string, a action.ActionRequest) (issuer.Authorization, error) {
 	return f(ctx, peer, permitID, attemptID, a)
 }
 

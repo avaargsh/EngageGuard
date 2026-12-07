@@ -144,6 +144,25 @@ jobs:
           done
           grep -F 'GUARD_RESOLVED_EXECUTOR_CREDENTIAL_CANDIDATE_PASS mtls=real same_spiffe_distinct_leaf=true rotation=verified revoked=denied mid_read_revocation=denied outage=denied binding_drift=denied registry=fixture effect=absent production=false' "$log"
           if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
+      - name: Require exact-source current issuance authority fence
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          test -n "$GUARD_PG_DSN"
+          log="$RUNNER_TEMP/resolved-current-authority.log"
+          go test -race -count=1 -v ./internal/executorpep -run '^TestResolvedGateTypedAuthorityFence$' | tee "$log"
+          for phase in tool_binding contract policy hash expired missing_attempt missing_turn missing_approval missing_risk mid_read_attempt mid_read_turn mid_read_approval mid_read_risk; do
+            grep -F -- "--- PASS: TestResolvedGateTypedAuthorityFence/$phase (" "$log"
+          done
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^TestApprovalBoundPermitLifecycle$' | tee -a "$log"
+          for phase in live_attempt_drift live_turn_drift live_approval_drift live_risk_drift live_risk_changes_between_reads live_same_authority_restored; do
+            grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/revoked/$phase (" "$log"
+          done
+          grep -F 'GUARD_RESOLVED_CURRENT_ISSUANCE_FENCE_PASS postgres=real mtls=real attempt=bound turn=bound approval=bound risk=bound drift=denied restored=true authority=fixture effect=absent production=false' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
       - name: Require independent executor credential read candidate evidence
         shell: bash
         env:

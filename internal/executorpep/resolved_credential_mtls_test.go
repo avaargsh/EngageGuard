@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/action"
+	"github.com/avaargsh/EngageGuard/internal/issuer"
 )
 
 // The mutable credential catalog is an isolated authority fixture. It is
@@ -27,29 +28,29 @@ type credentialLifecycleFixture struct {
 	ledgerReads int
 }
 
-func (f *credentialLifecycleFixture) VerifyResolvedCurrent(_ context.Context, credential ExecutorCredential, permit, attempt string, a action.ActionRequest) error {
+func (f *credentialLifecycleFixture) VerifyResolvedCurrent(_ context.Context, credential ExecutorCredential, permit, attempt string, a action.ActionRequest) (issuer.Authorization, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.liveReads++
 	if f.outage {
-		return ErrUnavailable
+		return issuer.Authorization{}, ErrUnavailable
 	}
 	hash, err := action.ActionHash(a)
 	if err != nil || hash != f.hash || permit != testPermitID || attempt != testAttemptID || !f.active[credential] {
-		return ErrLiveDenied
+		return issuer.Authorization{}, ErrLiveDenied
 	}
 	if f.revokeFirst && f.liveReads == 1 {
 		delete(f.active, credential)
 	}
-	return nil
+	return testCurrentAuthorization(a), nil
 }
 
-func (f *credentialLifecycleFixture) InspectResolvedPreEffectLedger(_ context.Context, permit, attempt string, a action.ActionRequest) error {
+func (f *credentialLifecycleFixture) InspectResolvedPreEffectAuthority(_ context.Context, permit, attempt string, a action.ActionRequest, current issuer.Authorization) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ledgerReads++
 	hash, err := action.ActionHash(a)
-	if err != nil || hash != f.hash || permit != testPermitID || attempt != testAttemptID {
+	if err != nil || hash != f.hash || permit != testPermitID || attempt != testAttemptID || !current.MatchesResolvedAction(a, time.Now()) {
 		return ErrBlocked
 	}
 	return nil

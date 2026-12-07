@@ -189,15 +189,15 @@ func liveRuntimePermitPreflight(t *testing.T, ctx context.Context, required func
 		LeafSHA256:      sha256.Sum256(executorCert.Certificate[0]),
 		TrustRootSHA256: sha256.Sum256(root.Raw),
 	}
-	live := liveReviewerExecutorAuthority(func(ctx context.Context, peer executorpep.ExecutorCredential, permitID, attemptID string, a action.ActionRequest) error {
+	currentSource, err := executorpep.NewIssuerLiveAuthority(reviewBound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := liveReviewerExecutorAuthority(func(ctx context.Context, peer executorpep.ExecutorCredential, permitID, attemptID string, a action.ActionRequest) (issuer.Authorization, error) {
 		if peer != expectedCredential || permitID != permit.PermitID || attemptID != intent.AttemptID {
-			return executorpep.ErrLiveDenied
+			return issuer.Authorization{}, executorpep.ErrLiveDenied
 		}
-		_, err := reviewBound.VerifyIssue(ctx, a)
-		if errors.Is(err, issuer.ErrDenied) {
-			return executorpep.ErrLiveDenied
-		}
-		return err
+		return currentSource.VerifyResolvedCurrent(ctx, peer, permitID, attemptID, a)
 	})
 	gate, err := executorpep.NewResolvedGate(executorpep.ResolvedBinding{
 		Binding:           executorpep.Binding{ExecutorSPIFFEID: executorID, TenantID: resolved.TenantID, Audience: resolved.Audience, ClientRoot: root},

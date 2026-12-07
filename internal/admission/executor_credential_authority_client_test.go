@@ -19,6 +19,7 @@ import (
 
 	"github.com/avaargsh/EngageGuard/internal/action"
 	"github.com/avaargsh/EngageGuard/internal/executorpep"
+	"github.com/avaargsh/EngageGuard/internal/issuer"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -186,11 +187,14 @@ func TestExecutorCredentialReadBoundaryPostgresMTLS(t *testing.T) {
 	defer client.CloseIdleConnections()
 
 	var liveCalls, ledgerCalls atomic.Int32
-	live := liveReviewerExecutorAuthority(func(_ context.Context, _ executorpep.ExecutorCredential, _, _ string, _ action.ActionRequest) error {
+	live := liveReviewerExecutorAuthority(func(_ context.Context, _ executorpep.ExecutorCredential, _, _ string, a action.ActionRequest) (issuer.Authorization, error) {
 		liveCalls.Add(1)
-		return nil
+		return testCurrentAuthorization(a), nil
 	})
-	ledger := credentialTestLedger(func(ctx context.Context, _, _ string, _ action.ActionRequest) error {
+	ledger := credentialTestLedger(func(ctx context.Context, _, _ string, a action.ActionRequest, current issuer.Authorization) error {
+		if !current.MatchesResolvedAction(a, time.Now()) {
+			return executorpep.ErrBlocked
+		}
 		if ledgerCalls.Add(1) == 2 {
 			switch mode.Load().(string) {
 			case "final_revocation":
@@ -310,8 +314,24 @@ func TestExecutorCredentialReadBoundaryPostgresMTLS(t *testing.T) {
 	t.Log("GUARD_EXECUTOR_CREDENTIAL_REMOTE_READ_CANDIDATE_PASS mtls=real postgres=real registry=fixture reader=select_only challenge=fresh rotation=verified revoked=denied final_drift=denied acl_outage=denied effect=absent production=false")
 }
 
-type credentialTestLedger func(context.Context, string, string, action.ActionRequest) error
+type credentialTestLedger func(context.Context, string, string, action.ActionRequest, issuer.Authorization) error
 
-func (f credentialTestLedger) InspectResolvedPreEffectLedger(ctx context.Context, permit, attempt string, a action.ActionRequest) error {
-	return f(ctx, permit, attempt, a)
+func (f credentialTestLedger) InspectResolvedPreEffectAuthority(ctx context.Context, permit, attempt string, a action.ActionRequest, current issuer.Authorization) error {
+	return f(ctx, permit, attempt, a, current)
+}
+
+func testCurrentAuthorization(a action.ActionRequest) issuer.Authorization {
+	hash, _ := action.ActionHash(a)
+	attempt := "runtime-attempt-1"
+	if a.Capability.ID == action.SandboxOCIStartCapability {
+		binding, _ := a.OCIStartBinding()
+		attempt = binding.RuntimeAttemptID
+	}
+	return issuer.Authorization{
+		TenantID: a.TenantID, RunID: a.RunID, RuntimeAttemptID: attempt, TurnID: "turn-1",
+		ApprovalRef: "approval-1", RiskRevision: "risk-1", DecisionID: a.DecisionID, PlanID: a.PlanID,
+		PlanHash: a.PlanHash, StepID: a.StepID, CapabilityID: a.Capability.ID, CapabilityVersion: a.Capability.Version,
+		CapabilityContractSHA256: a.Capability.ContractSHA256, ActionHash: hash, ToolBindingDigest: a.ToolBindingDigest,
+		PolicyVersion: a.PolicyVersion, Audience: a.Audience, ValidUntil: time.Now().Add(time.Minute),
+	}
 }
