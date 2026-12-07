@@ -1,0 +1,139 @@
+package postgres
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
+)
+
+func TestOriginalIdentityIndependentDatabaseRolesCandidate(t *testing.T) {
+	store, db := integrationStore(t)
+	restrictPublicDatabaseTempForPermitTest(t, db)
+	ctx := context.Background()
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, stmt := range strings.Split(originalRuntimeIdentityCandidateDDL, "\n-- statement break\n") {
+		if strings.TrimSpace(stmt) != "" {
+			exec(stmt)
+		}
+	}
+	serial := time.Now().UnixNano()
+	writerRole := fmt.Sprintf("guard_identity_writer_%d", serial)
+	readerRole := fmt.Sprintf("guard_identity_reader_%d", serial)
+	login := func(role string) *sql.DB {
+		t.Helper()
+		passwordBytes := make([]byte, 24)
+		if _, err := rand.Read(passwordBytes); err != nil {
+			t.Fatal(err)
+		}
+		password := fmt.Sprintf("%x", passwordBytes)
+		exec("CREATE ROLE " + role + " LOGIN PASSWORD '" + password + "'")
+		t.Cleanup(func() {
+			if _, err := db.ExecContext(context.Background(), "DROP OWNED BY "+role); err != nil {
+				t.Error(err)
+			}
+			if _, err := db.ExecContext(context.Background(), "DROP ROLE "+role); err != nil {
+				t.Error(err)
+			}
+		})
+		exec("GRANT USAGE ON SCHEMA " + store.trustedSchema + " TO " + role)
+		config, err := pgx.ParseConfig(os.Getenv("GUARD_PG_DSN"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.User, config.Password = role, password
+		config.RuntimeParams["search_path"] = store.trustedSchema
+		conn := stdlib.OpenDB(*config)
+		t.Cleanup(func() { _ = conn.Close() })
+		var session, current string
+		if err := conn.QueryRowContext(ctx, "SELECT session_user,current_user").Scan(&session, &current); err != nil || session != role || current != role {
+			t.Fatalf("independent LOGIN failed: %q %q %v", session, current, err)
+		}
+		return conn
+	}
+	writer, reader := login(writerRole), login(readerRole)
+	for _, table := range []string{"guard_action_operations", "guard_accepted_submission_snapshots", "guard_original_runtime_identities"} {
+		exec("GRANT SELECT, INSERT ON " + table + " TO " + writerRole)
+		exec("GRANT SELECT ON " + table + " TO " + readerRole)
+	}
+	exec("GRANT SELECT ON guard_schema_migrations TO " + writerRole)
+	exec("GRANT INSERT ON guard_outbox_events TO " + writerRole)
+	verify := func() error {
+		return verifyOriginalIdentityRoleSeparationCandidate(ctx, writer, reader, store.trustedSchema, writerRole, readerRole)
+	}
+	if err := verify(); err != nil {
+		t.Fatalf("minimal roles rejected: %v", err)
+	}
+	if err := verifyOriginalIdentityRoleSeparationCandidate(ctx, db, reader, store.trustedSchema, writerRole, readerRole); !errors.Is(err, ErrOriginalIdentityRoleUnsafe) {
+		t.Fatalf("admin pool substituted for writer: %v", err)
+	}
+	identity := originalAdmissionIdentity{
+		SchemaVersion: "guard.original-runtime-identity.v1", TenantID: "tenant-a",
+		SubjectID: "subject-a", ActorID: "actor-a", WorkloadID: "workload-a", ServiceID: "agent-runtime",
+		SPIFFEID: "spiffe://platform.example/ns/agents/sa/agent-runtime", TrustRootSHA256: strings.Repeat("a", 64),
+	}
+	writerStore, err := NewWithTrustedSchema(writer, store.trustedSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, created, err := writerStore.acceptWithOriginalIdentity(ctx, identity, "role-bound", sampleSubmission())
+	if err != nil || !created {
+		t.Fatalf("restricted writer acceptance: %+v %v %v", op, created, err)
+	}
+	var actor string
+	if err := reader.QueryRowContext(ctx, "SELECT actor_id FROM guard_original_runtime_identities WHERE tenant_id=$1 AND operation_id=$2", op.TenantID, op.OperationID).Scan(&actor); err != nil || actor != identity.ActorID {
+		t.Fatalf("restricted reader: %q %v", actor, err)
+	}
+	for _, probe := range []struct {
+		db        *sql.DB
+		statement string
+	}{
+		{reader, "INSERT INTO guard_original_runtime_identities DEFAULT VALUES"},
+		{reader, "UPDATE guard_original_runtime_identities SET actor_id='changed'"},
+		{reader, "DELETE FROM guard_original_runtime_identities"},
+		{reader, "TRUNCATE guard_original_runtime_identities"},
+		{writer, "UPDATE guard_original_runtime_identities SET actor_id='changed'"},
+		{writer, "INSERT INTO guard_permits DEFAULT VALUES"},
+		{writer, "CREATE TEMP TABLE guard_original_runtime_identities(id int)"},
+		{reader, "CREATE TEMP TABLE guard_original_runtime_identities(id int)"},
+	} {
+		_, err := probe.db.ExecContext(ctx, probe.statement)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Fatalf("expected SQLSTATE 42501 for %s: %v", probe.statement, err)
+		}
+	}
+	for _, tc := range []struct {
+		change, restore string
+	}{
+		{"GRANT UPDATE (actor_id) ON guard_original_runtime_identities TO " + readerRole, "REVOKE UPDATE (actor_id) ON guard_original_runtime_identities FROM " + readerRole},
+		{"GRANT INSERT ON guard_permits TO " + writerRole, "REVOKE INSERT ON guard_permits FROM " + writerRole},
+		{"REVOKE SELECT ON guard_original_runtime_identities FROM " + readerRole, "GRANT SELECT ON guard_original_runtime_identities TO " + readerRole},
+		{"GRANT SELECT (event_type) ON guard_outbox_events TO " + readerRole, "REVOKE SELECT (event_type) ON guard_outbox_events FROM " + readerRole},
+		{"GRANT TEMPORARY ON DATABASE guard_ci TO " + writerRole, "REVOKE TEMPORARY ON DATABASE guard_ci FROM " + writerRole},
+	} {
+		exec(tc.change)
+		if err := verify(); !errors.Is(err, ErrOriginalIdentityRoleUnsafe) {
+			t.Fatalf("role drift accepted: %s: %v", tc.change, err)
+		}
+		exec(tc.restore)
+		if err := verify(); err != nil {
+			t.Fatalf("restored role rejected: %v", err)
+		}
+	}
+	t.Log("GUARD_ORIGINAL_IDENTITY_ROLE_CANDIDATE_PASS independent_login=true writer=accepted reader=read_only temp=denied permit=denied drift=denied restored=true production=false")
+}
