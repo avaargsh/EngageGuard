@@ -47,7 +47,7 @@ func (s *Store) acceptWithOriginalIdentity(ctx context.Context, identity origina
 }
 
 // Check the candidate relation on the same physical transaction. This is
-// only a relation identity check, not full migration or trigger attestation.
+// relation identity and selected trigger/key checks, not full migration attestation.
 func (s *Store) checkOriginalIdentityCandidate(ctx context.Context, tx *sql.Tx) error {
 	var safe bool
 	err := tx.QueryRowContext(ctx, `
@@ -65,7 +65,7 @@ func (s *Store) checkOriginalIdentityCandidate(ctx context.Context, tx *sql.Tx) 
 	if err != nil || !safe {
 		return fmt.Errorf("%w: candidate original identity relation: %v", ErrSchemaDrift, err)
 	}
-	return nil
+	return verifyOriginalIdentityCandidateCatalog(ctx, tx)
 }
 
 func (s *Store) insertOriginalIdentityTx(ctx context.Context, tx *sql.Tx, op Operation, i originalAdmissionIdentity) error {
