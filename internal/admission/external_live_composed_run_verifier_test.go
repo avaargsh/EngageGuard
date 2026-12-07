@@ -200,4 +200,9 @@ func TestExternalLiveComposedRunVerifier(t *testing.T) {
 		}
 		t.Logf("GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase=revoked run=%s denial=true admission_write=false production=false", runID)
 	}
+	// Separate, explicitly provisioned candidate ledger, shared by verified
+	// and revoked subprocesses. The existing read-only gate stays unchanged.
+	if config := os.Getenv("GUARD_COMPOSED_BOUND_CONFIG"); config != "" && expect != "postflight" {
+		qualifyLiveComposedBoundAdmission(t, verifier, principal, submission, expect, config)
+	}
 }
