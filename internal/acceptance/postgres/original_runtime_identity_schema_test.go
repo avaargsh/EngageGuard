@@ -23,6 +23,10 @@ func TestOriginalRuntimeIdentitySchemaCandidate(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("legacy operation: %+v %v %v", op, created, err)
 	}
+	fresh, created, err := store.Accept(ctx, "tenant-a", "candidate-operation", sampleSubmission())
+	if err != nil || !created {
+		t.Fatalf("candidate operation fixture: %+v %v %v", fresh, created, err)
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -48,10 +52,6 @@ func TestOriginalRuntimeIdentitySchemaCandidate(t *testing.T) {
 	}
 	if count() != 0 {
 		t.Fatal("candidate fabricated original identities for historical operations")
-	}
-	fresh, created, err := store.Accept(ctx, "tenant-a", "candidate-operation", sampleSubmission())
-	if err != nil || !created {
-		t.Fatalf("candidate operation fixture: %+v %v %v", fresh, created, err)
 	}
 	const insert = `INSERT INTO guard_original_runtime_identities
 	    (tenant_id,operation_id,submission_key,submission_digest,identity_schema,subject_id,actor_id,workload_id,service_id,spiffe_id,trust_root_sha256)

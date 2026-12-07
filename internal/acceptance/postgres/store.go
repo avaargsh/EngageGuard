@@ -397,6 +397,8 @@ func (s *Store) accept(ctx context.Context, tenantID, submissionKey string, raw 
 		if err := s.checkOriginalIdentityCandidate(ctx, tx); err != nil {
 			return Operation{}, false, err
 		}
+	} else if err := checkLegacyAdmissionAllowed(ctx, tx); err != nil {
+		return Operation{}, false, err
 	}
 
 	op := Operation{TenantID: tenantID, SubmissionKey: submissionKey, SubmissionDigest: digest}

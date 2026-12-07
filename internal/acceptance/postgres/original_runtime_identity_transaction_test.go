@@ -11,6 +11,10 @@ import (
 func TestOriginalRuntimeIdentityAtomicAcceptanceCandidate(t *testing.T) {
 	store, db := integrationStore(t)
 	ctx := context.Background()
+	legacy, _, err := store.Accept(ctx, "tenant-a", "legacy", sampleSubmission())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, stmt := range strings.Split(originalRuntimeIdentityCandidateDDL, "\n-- statement break\n") {
 		if strings.TrimSpace(stmt) != "" {
 			if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -22,10 +26,6 @@ func TestOriginalRuntimeIdentityAtomicAcceptanceCandidate(t *testing.T) {
 		SchemaVersion: "guard.original-runtime-identity.v1", TenantID: "tenant-a",
 		SubjectID: "subject-a", ActorID: "actor-a", WorkloadID: "workload-a", ServiceID: "agent-runtime",
 		SPIFFEID: "spiffe://platform.example/ns/agents/sa/agent-runtime", TrustRootSHA256: strings.Repeat("a", 64),
-	}
-	legacy, _, err := store.Accept(ctx, identity.TenantID, "legacy", sampleSubmission())
-	if err != nil {
-		t.Fatal(err)
 	}
 	if _, _, err := store.acceptWithOriginalIdentity(ctx, identity, legacy.SubmissionKey, sampleSubmission()); !errors.Is(err, ErrOriginalIdentityConflict) {
 		t.Fatalf("legacy replay must not acquire fabricated provenance: %v", err)
