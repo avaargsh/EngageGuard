@@ -26,6 +26,10 @@ func TestOriginalIdentityIndependentDatabaseRolesCandidate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	legacy, _, err := store.Accept(ctx, "tenant-a", "legacy-before-reader", sampleSubmission())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, stmt := range strings.Split(originalRuntimeIdentityCandidateDDL, "\n-- statement break\n") {
 		if strings.TrimSpace(stmt) != "" {
 			exec(stmt)
@@ -145,10 +149,59 @@ func TestOriginalIdentityIndependentDatabaseRolesCandidate(t *testing.T) {
 		(SELECT count(*) FROM guard_outbox_events)`).Scan(&operations, &snapshots, &identities, &events); err != nil {
 		t.Fatal(err)
 	}
-	if operations != 1 || snapshots != 1 || identities != 1 || events != 1 {
+	if operations != 2 || snapshots != 2 || identities != 1 || events != 2 {
 		t.Fatalf("role drift left records: %d %d %d %d", operations, snapshots, identities, events)
 	}
 	t.Log("GUARD_ORIGINAL_IDENTITY_TX_ROLE_CANDIDATE_PASS wrong_pool=denied replay=denied fresh=denied public=denied third_role=denied restored=true production=false")
+	read := func() (acceptedOriginalIdentity, error) {
+		return readerStore.readAttestedOriginalIdentity(ctx, fence, op.TenantID, op.OperationID)
+	}
+	assertOriginal := func() {
+		t.Helper()
+		got, err := read()
+		if err != nil || got.Submission.Operation != op || got.Identity != identity ||
+			string(got.Submission.Raw) != string(sampleSubmission()) {
+			t.Fatalf("original identity source: %+v %v", got, err)
+		}
+	}
+	assertOriginal()
+	assertDenied := func(got acceptedOriginalIdentity, err, want error) {
+		t.Helper()
+		if !errors.Is(err, want) || got.Submission.Operation != (Operation{}) ||
+			len(got.Submission.Raw) != 0 || got.Identity != (originalAdmissionIdentity{}) {
+			t.Fatalf("unexpected source evidence: %+v %v (want %v)", got, err, want)
+		}
+	}
+	for _, candidate := range []*Store{store, writerStore} {
+		got, err := candidate.readAttestedOriginalIdentity(ctx, fence, op.TenantID, op.OperationID)
+		assertDenied(got, err, ErrOriginalIdentityRoleUnsafe)
+	}
+	got, err := readerStore.readAttestedOriginalIdentity(ctx, fence, "tenant-b", op.OperationID)
+	assertDenied(got, err, ErrSnapshotMissing)
+	got, err = readerStore.readAttestedOriginalIdentity(ctx, fence, legacy.TenantID, legacy.OperationID)
+	assertDenied(got, err, ErrSnapshotMissing)
+	got, err = readerStore.readAttestedOriginalIdentity(ctx, fence, op.TenantID, "not-a-uuid")
+	assertDenied(got, err, ErrSnapshotMissing)
+	for _, tc := range []struct {
+		change, restore string
+	}{
+		{"GRANT UPDATE (actor_id) ON guard_original_runtime_identities TO " + readerRole, "REVOKE UPDATE (actor_id) ON guard_original_runtime_identities FROM " + readerRole},
+		{"REVOKE SELECT ON guard_accepted_submission_snapshots FROM " + readerRole, "GRANT SELECT ON guard_accepted_submission_snapshots TO " + readerRole},
+		{"GRANT SELECT (actor_id) ON guard_original_runtime_identities TO PUBLIC", "REVOKE SELECT (actor_id) ON guard_original_runtime_identities FROM PUBLIC"},
+		{"GRANT SELECT ON guard_original_runtime_identities TO " + thirdRole, "REVOKE SELECT ON guard_original_runtime_identities FROM " + thirdRole},
+	} {
+		exec(tc.change)
+		got, err := read()
+		assertDenied(got, err, ErrOriginalIdentityRoleUnsafe)
+		exec(tc.restore)
+		assertOriginal()
+	}
+	exec("ALTER TABLE guard_original_runtime_identities DISABLE TRIGGER guard_original_identity_immutable_row")
+	got, err = read()
+	assertDenied(got, err, ErrSchemaDrift)
+	exec("ALTER TABLE guard_original_runtime_identities ENABLE ALWAYS TRIGGER guard_original_identity_immutable_row")
+	assertOriginal()
+	t.Log("GUARD_ORIGINAL_IDENTITY_READER_CANDIDATE_PASS exact_bytes=true identity=true wrong_pool=denied cross_tenant=denied legacy=denied malformed=denied drift=denied restored=true production=false")
 	var actor string
 	if err := reader.QueryRowContext(ctx, "SELECT actor_id FROM guard_original_runtime_identities WHERE tenant_id=$1 AND operation_id=$2", op.TenantID, op.OperationID).Scan(&actor); err != nil || actor != identity.ActorID {
 		t.Fatalf("restricted reader: %q %v", actor, err)
