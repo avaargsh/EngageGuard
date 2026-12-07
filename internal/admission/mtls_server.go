@@ -23,24 +23,45 @@ import (
 // and the authoritative RunVerifier remains required by the handler.
 // This does not issue Permits or authorize protected side effects.
 func NewMTLSHTTPServer(address string, admissionHandler http.Handler, certificate tls.Certificate, trustedClientCAs *x509.CertPool) (*http.Server, error) {
-	if strings.TrimSpace(address) == "" {
-		return nil, errors.New("Guard mTLS listen address required")
-	}
-	if _, _, err := net.SplitHostPort(address); err != nil {
-		return nil, fmt.Errorf("invalid Guard mTLS listen address: %w", err)
-	}
 	if admissionHandler == nil {
 		return nil, errors.New("Guard authenticated handler required")
 	}
 	// Never let a valid TLS connection bypass the authenticated admission
 	// pipeline or use an SPIFFE identity verified by an unpinned CA.
 	guardHandler, ok := admissionHandler.(*handler)
-	if !ok || guardHandler == nil || nilAuthority(guardHandler.verifier) || nilAuthority(guardHandler.store) {
+	if !ok || guardHandler == nil || nilAuthority(guardHandler.resolver) ||
+		nilAuthority(guardHandler.verifier) || nilAuthority(guardHandler.store) {
 		return nil, errors.New("Guard mTLS endpoint requires a complete admission handler")
 	}
 	spiffeResolver, ok := guardHandler.resolver.(*SPIFFEMTLSResolver)
 	if !ok || spiffeResolver == nil || len(spiffeResolver.trustedRootPins) == 0 {
 		return nil, errors.New("Guard mTLS endpoint requires trust-root-pinned SPIFFE Principal binding")
+	}
+	return newVerifiedGuardMTLSHTTPServer(address, admissionHandler, certificate, trustedClientCAs)
+}
+
+// NewReviewerActionEvidenceMTLSServer creates a separate ACP-only listener for
+// the read-only reviewer Action evidence contract. The handler pins the exact
+// ACP SPIFFE identity; the listener additionally requires a dedicated client
+// CA and TLS 1.3. It cannot issue reviewer grants, evaluate risk, or execute.
+func NewReviewerActionEvidenceMTLSServer(address string, evidenceHandler http.Handler, certificate tls.Certificate, trustedClientCAs *x509.CertPool) (*http.Server, error) {
+	typed, ok := evidenceHandler.(*reviewerActionEvidenceHandler)
+	if !ok || typed == nil || nilAuthority(typed.resolver) ||
+		typed.peer == "" || typed.tenant == "" {
+		return nil, errors.New("Guard reviewer evidence mTLS endpoint requires a configured evidence handler")
+	}
+	return newVerifiedGuardMTLSHTTPServer(address, evidenceHandler, certificate, trustedClientCAs)
+}
+
+func newVerifiedGuardMTLSHTTPServer(address string, next http.Handler, certificate tls.Certificate, trustedClientCAs *x509.CertPool) (*http.Server, error) {
+	if strings.TrimSpace(address) == "" {
+		return nil, errors.New("Guard mTLS listen address required")
+	}
+	if _, _, err := net.SplitHostPort(address); err != nil {
+		return nil, fmt.Errorf("invalid Guard mTLS listen address: %w", err)
+	}
+	if next == nil {
+		return nil, errors.New("Guard authenticated handler required")
 	}
 	if trustedClientCAs == nil || len(trustedClientCAs.Subjects()) == 0 {
 		return nil, errors.New("dedicated nonempty Guard client CA pool required")
@@ -82,7 +103,7 @@ func NewMTLSHTTPServer(address string, admissionHandler http.Handler, certificat
 
 	return &http.Server{
 		Addr:    address,
-		Handler: requireVerifiedClientTLS(admissionHandler),
+		Handler: requireVerifiedClientTLS(next),
 		TLSConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			ClientAuth:   tls.RequireAndVerifyClientCert,

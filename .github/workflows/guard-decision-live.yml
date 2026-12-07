@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: avaargsh/agent-runtime
-          ref: 83d7c73628ac97d870240b5a825e40bccb4dd206
+          ref: 280ab99c9844645da0518fe8b775d22827bad624
           path: runtime-api
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -67,7 +67,7 @@ jobs:
         run: |
           test "$(git -C acp rev-parse HEAD)" = '424ca92d16c481aac61d5f00379b72d481a2ca18'
           test "$(git -C issuer-fixture rev-parse HEAD)" = '5b0109cbafcf659f2230f7a38fc560b8644332a9'
-          test "$(git -C runtime-api rev-parse HEAD)" = '83d7c73628ac97d870240b5a825e40bccb4dd206'
+          test "$(git -C runtime-api rev-parse HEAD)" = '280ab99c9844645da0518fe8b775d22827bad624'
           test "$(git -C decision rev-parse HEAD)" = 'cefa650c76576a53551482c4584786b0a79ef289'
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
           git -C guard rev-parse HEAD
@@ -77,6 +77,21 @@ jobs:
           cache: false
       - name: Verify patched toolchain
         run: test "$(go env GOVERSION)" = "go1.27.4"
+      - name: Apply exact test-only ACP Runtime current Attempt ACL fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=internal/runtimeinspect/live_runtime_decision_test.go
+          patch="$GITHUB_WORKSPACE/guard/testdata/interop/acp-runtime-current-attempt-select.patch"
+          test -z "$(git -C acp status --porcelain)"
+          test "$(git -C acp hash-object "$fixture")" = '9c65227e6cbc8d158599336300c694aec61ec4a1'
+          git -C acp apply --check "$patch"
+          git -C acp apply "$patch"
+          test "$(git -C acp diff --name-only)" = "$fixture"
+          test "$(git -C acp hash-object "$fixture")" = 'e4a7545d193fb7ddf8d54cc864bfe865331d0ee3'
+          git -C acp diff --check
+          # The checkout remains source-pinned; only the disposable test driver
+          # grants the new least-privilege SELECT and verifies its ACL.
       - name: Create separate authoritative databases
         env:
           PGPASSWORD: acp-test-only
@@ -128,7 +143,10 @@ jobs:
           ACP_RUNTIME_API_BIN: ${{ runner.temp }}/acp-runtime-api
           ACP_RUNTIME_TEMPORAL_TEST_BIN: ${{ runner.temp }}/runtime-temporal-acceptance
           PGTEST_DSN: postgres://postgres:acp-test-only@127.0.0.1:5432/acp_golden?sslmode=disable
-        run: bash ../issuer-fixture/scripts/test-real-oidc-admission.sh golden-path
+        run: |
+          set -euo pipefail
+          bash ../issuer-fixture/scripts/test-real-oidc-admission.sh golden-path | tee "$RUNNER_TEMP/same-run-live.log"
+          grep -F 'SAME_RUN_RUNTIME_CURRENT_ATTEMPT_ACL_PASS select=allowed write=denied' "$RUNNER_TEMP/same-run-live.log"
 
   reviewer-authority:
     runs-on: ubuntu-latest
@@ -154,7 +172,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: avaargsh/agent-control-panel
-          ref: 006a1d6fef9e99bbc901c1d1e5c23f815b2cc005
+          ref: edef3926d97ca8c9babbc085760c021ea87173f5
           path: acp
           persist-credentials: false
       - name: Verify exact ACP and Guard source
@@ -162,7 +180,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git -C acp rev-parse HEAD)" = '006a1d6fef9e99bbc901c1d1e5c23f815b2cc005'
+          test "$(git -C acp rev-parse HEAD)" = 'edef3926d97ca8c9babbc085760c021ea87173f5'
           git -C guard rev-parse HEAD
           git -C acp rev-parse HEAD
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
@@ -185,7 +203,7 @@ jobs:
           openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
             -subj /CN=reviewer-test-ca -keyout ca.key -out ca.crt \
             -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
-          for name in server client review-server reviewer; do
+          for name in server client review-server reviewer evidence-server evidence-client executor; do
             openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
               -subj "/CN=$name" -keyout "$name.key" -out "$name.csr"
             printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' > "$name.ext"
@@ -193,6 +211,12 @@ jobs:
               printf '%s\n' 'extendedKeyUsage=serverAuth' 'subjectAltName=IP:127.0.0.1,URI:spiffe://reviewer.test/ns/acp/sa/authority' >> "$name.ext"
             elif [[ "$name" = client ]]; then
               printf '%s\n' 'extendedKeyUsage=clientAuth' 'subjectAltName=URI:spiffe://reviewer.test/ns/guard/sa/engageguard' >> "$name.ext"
+            elif [[ "$name" = evidence-server ]]; then
+              printf '%s\n' 'extendedKeyUsage=serverAuth' 'subjectAltName=IP:127.0.0.1,URI:spiffe://reviewer.test/ns/guard/sa/engageguard' >> "$name.ext"
+            elif [[ "$name" = executor ]]; then
+              printf '%s\n' 'extendedKeyUsage=clientAuth' 'subjectAltName=URI:spiffe://reviewer.test/ns/sandbox/sa/executor' >> "$name.ext"
+            elif [[ "$name" = evidence-client ]]; then
+              printf '%s\n' 'extendedKeyUsage=clientAuth' 'subjectAltName=URI:spiffe://reviewer.test/ns/acp/sa/authority' >> "$name.ext"
             elif [[ "$name" = review-server ]]; then
               printf '%s\n' 'extendedKeyUsage=serverAuth' 'subjectAltName=IP:127.0.0.1,URI:spiffe://reviewer.test/ns/guard/sa/review' >> "$name.ext"
             else
@@ -224,4 +248,113 @@ jobs:
           grep -F 'ACP_FORMAL_REVIEWER_RECOVERY_PASS grants=1 audits=1' "$RUNNER_TEMP/reviewer-live.log"
           grep -F 'GUARD_LIVE_APPROVAL_LEDGER_PASS operations=1 events=2 permits=0 execution_audit=0 persistent_client=true' "$RUNNER_TEMP/reviewer-live.log"
           grep -F 'ACP_GUARD_REVIEWER_INTEROP_PASS terminal_grants=1 audits=2 production=false' "$RUNNER_TEMP/reviewer-live.log"
+          grep -F 'ACP_GUARD_SAME_OPERATION_REMOTE_EVIDENCE_PASS' "$RUNNER_TEMP/reviewer-live.log"
+          grep -F 'ACP_GUARD_SAME_OPERATION_PERMIT_PASS permits=1 evidence=1 intents=1 approval_events=3 effects=0 approval_revoked=denied authority=fixture production=false dispatch_audit=1 bound_audit=1 provider_observations=0 unknown_events=0' "$RUNNER_TEMP/reviewer-live.log"
+          grep -F 'ACP_GUARD_SAME_OPERATION_MTLS_PEP_PASS live_reads=3 executor=necessary_only wrong_peer=denied approval_revoked=denied dispatch=absent authority=fixture production=false' "$RUNNER_TEMP/reviewer-live.log"
           grep -F -- '--- PASS: TestExternalGuardReviewerPermissionLive' "$RUNNER_TEMP/reviewer-live.log"
+
+  reviewer-action-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: reviewer-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: guard
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: avaargsh/agent-control-panel
+          ref: edef3926d97ca8c9babbc085760c021ea87173f5
+          path: acp
+          persist-credentials: false
+      - name: Verify exact interop source pins
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git -C acp rev-parse HEAD)" = 'edef3926d97ca8c9babbc085760c021ea87173f5'
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Compile pinned ACP reviewer action evidence client
+        working-directory: acp
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(go env GOVERSION)" = 'go1.27.4'
+          driver=internal/admission/external_guard_action_evidence_live_test.go
+          test ! -e "$driver"
+          cp ../guard/testdata/interop/acp_reviewer_action_evidence_live_test.go "$driver"
+          trap 'rm -f "$driver"' EXIT
+          go test -race -c -o "$RUNNER_TEMP/acp-action-evidence" ./internal/admission
+      - name: Compile pinned ACP formal transaction interop driver
+        working-directory: acp
+        shell: bash
+        run: |
+          set -euo pipefail
+          driver=cmd/acp-authority-api/external_guard_action_transaction_live_test.go
+          test ! -e "$driver"
+          cp ../guard/testdata/interop/acp_reviewer_action_transaction_live_test.go "$driver"
+          trap 'rm -f "$driver"' EXIT
+          go test -race -c -o "$RUNNER_TEMP/acp-action-transaction" ./cmd/acp-authority-api
+      - name: Generate disposable action evidence mTLS credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/action-evidence-tls"
+          mkdir "$dir"
+          cd "$dir"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+            -subj /CN=action-evidence-ci -keyout ca.key -out ca.crt \
+            -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
+          for name in server client; do
+            openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+              -subj "/CN=$name" -keyout "$name.key" -out "$name.csr"
+            printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' > "$name.ext"
+            if [[ "$name" = server ]]; then
+              printf '%s\n' 'extendedKeyUsage=serverAuth' 'subjectAltName=IP:127.0.0.1,URI:spiffe://reviewer.test/ns/guard/sa/engageguard' >> "$name.ext"
+            else
+              printf '%s\n' 'extendedKeyUsage=clientAuth' 'subjectAltName=URI:spiffe://reviewer.test/ns/acp/sa/authority' >> "$name.ext"
+            fi
+            openssl x509 -req -days 1 -in "$name.csr" -CA ca.crt -CAkey ca.key \
+              -CAcreateserial -extfile "$name.ext" -out "$name.crt"
+          done
+      - name: Require real Guard PostgreSQL and independent ACP mTLS evidence round trip
+        working-directory: guard
+        shell: bash
+        env:
+          GUARD_LIVE_ACTION_EVIDENCE: '1'
+          GUARD_ACTION_EVIDENCE_DSN: postgres://postgres:reviewer-ci-only@127.0.0.1:5432/postgres?sslmode=disable
+          GUARD_ACTION_EVIDENCE_CERT_DIR: ${{ runner.temp }}/action-evidence-tls
+          GUARD_ACTION_EVIDENCE_ACP_BIN: ${{ runner.temp }}/acp-action-evidence
+          GUARD_ACTION_EVIDENCE_FORMAL_BIN: ${{ runner.temp }}/acp-action-transaction
+        run: |
+          set -euo pipefail
+          test -x "$GUARD_ACTION_EVIDENCE_ACP_BIN"
+          test -x "$GUARD_ACTION_EVIDENCE_FORMAL_BIN"
+          go test -race -count=1 -v ./internal/admission -run '^TestExternalLiveReviewerActionEvidence$' | tee "$RUNNER_TEMP/action-evidence-live.log"
+          grep -F 'ACP_ACTION_EVIDENCE_CLIENT_LIVE_PASS exact_receipt=true fresh_challenge=true wrong_hash=denied unknown_operation=denied self_grant=denied wrong_server=unavailable' "$RUNNER_TEMP/action-evidence-live.log"
+          grep -F 'GUARD_ACP_ACTION_EVIDENCE_INTEROP_PASS postgres=real mtls=real operations=1 permits=0 effects=0 resolver=fixture production=false' "$RUNNER_TEMP/action-evidence-live.log"
+          grep -F -- '--- PASS: TestExternalLiveReviewerActionEvidence ' "$RUNNER_TEMP/action-evidence-live.log"
+          for phase in short_intent revoke; do
+            grep -F -- "--- PASS: TestExternalGuardActionEvidenceClientLive/$phase (" "$RUNNER_TEMP/action-evidence-live.log"
+          done
+          grep -F 'ACP_REMOTE_EVIDENCE_ROLLBACK_PASS grants=0 audits=0' "$RUNNER_TEMP/action-evidence-live.log"
+          grep -F 'ACP_REMOTE_EVIDENCE_RECOVERY_PASS grants=1 audits=1' "$RUNNER_TEMP/action-evidence-live.log"
+          grep -F 'ACP_REMOTE_EVIDENCE_TRANSACTION_PASS grants=1 audits=2 revoked=true hash_denied=true production=false' "$RUNNER_TEMP/action-evidence-live.log"
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/action-evidence-live.log"; then exit 1; fi

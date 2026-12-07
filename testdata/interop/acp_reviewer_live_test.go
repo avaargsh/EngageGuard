@@ -222,7 +222,7 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 		return ""
 	}
 	fields := strings.Fields(readMarker("GUARD_LIVE_REVIEWER_READY "))
-	if len(fields) != 3 || !reviewerMutationUUID.MatchString(fields[1]) || !reviewerMutationDigest.MatchString(fields[2]) {
+	if len(fields) != 4 || !reviewerMutationUUID.MatchString(fields[1]) || !reviewerMutationDigest.MatchString(fields[2]) {
 		t.Fatal("invalid Guard operation/action digest")
 	}
 	operation, actionHash := fields[1], fields[2]
@@ -235,9 +235,9 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 			t.Fatalf("unexpected Guard phase: %s", got)
 		}
 	}
-	// Actual ACP bearer introspection uses a disposable HTTPS IdP fixture;
-	// the action receipt below is injected test evidence, not a live Guard
-	// action/risk authority. No production issuer endpoint is mounted.
+	// The disposable HTTPS IdP and Guard ActionRequest resolver are fixtures.
+	// The action evidence receipt comes from the same Guard process and
+	// accepted operation as the approval ledger below.
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	const bearer = "formal-fixture-token"
 	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -284,9 +284,17 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 		return policy
 	}
 	policy := newPolicy(writer)
-	authority := func(_ context.Context, _ pgx.Tx, req admission.ReviewerActionEvidenceRequest) (admission.ReviewerActionEvidenceReceipt, error) {
-		return admission.ReviewerActionEvidenceReceipt{Request: req, SourceDigest: strings.Repeat("b", 64), ExpiresAt: time.Now().UTC().Add(time.Minute)}, nil
+	evidenceCert, err := tls.LoadX509KeyPair(filepath.Join(certDir, "evidence-client.crt"), filepath.Join(certDir, "evidence-client.key"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	evidenceClient, err := admission.NewGuardReviewerActionEvidenceClient(fields[3],
+		"spiffe://reviewer.test/ns/guard/sa/engageguard", "spiffe://reviewer.test/ns/acp/sa/authority", issue.TenantID, roots, evidenceCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evidenceClient.CloseIdleConnections()
+	authority := evidenceClient.ResolveReviewerActionEvidence
 	const issueID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 	const revokeID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 	lostACK := errors.New("simulated lost COMMIT acknowledgement")
@@ -413,5 +421,6 @@ func TestExternalGuardReviewerPermissionLive(t *testing.T) {
 	if err != nil || scan.Err() != nil || !ledgerPass || !testPass {
 		t.Fatalf("persistent Guard approval process failed or skipped: %v scanner=%v", err, scan.Err())
 	}
+	t.Log("ACP_GUARD_SAME_OPERATION_REMOTE_EVIDENCE_PASS grant=committed approval=observed revoked=denied resolver=fixture production=false")
 	t.Log("ACP_GUARD_REVIEWER_INTEROP_PASS terminal_grants=1 audits=2 production=false")
 }
