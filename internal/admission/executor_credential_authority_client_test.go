@@ -293,7 +293,7 @@ func TestExecutorCredentialReadBoundaryPostgresMTLS(t *testing.T) {
 		defer wrong.CloseIdleConnections()
 		scope := executorpep.CredentialScope{
 			Credential: executorpep.ExecutorCredential{SPIFFEID: registryExecutorID, LeafSHA256: newLeaf, TrustRootSHA256: root},
-			TenantID: a.TenantID, Audience: a.Audience, ToolBindingDigest: a.ToolBindingDigest,
+			TenantID:   a.TenantID, Audience: a.Audience, ToolBindingDigest: a.ToolBindingDigest,
 		}
 		before := reads.Load()
 		if _, err := wrong.ReadCurrentCredential(ctx, scope); !errors.Is(err, executorpep.ErrUnavailable) || reads.Load() != before {
