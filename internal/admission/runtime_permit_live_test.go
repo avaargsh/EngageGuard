@@ -202,7 +202,7 @@ func liveRuntimePermitPreflight(t *testing.T, ctx context.Context, required func
 	gate, err := executorpep.NewResolvedGate(executorpep.ResolvedBinding{
 		Binding:           executorpep.Binding{ExecutorSPIFFEID: executorID, TenantID: resolved.TenantID, Audience: resolved.Audience, ClientRoot: root},
 		ToolBindingDigest: resolved.ToolBindingDigest,
-	}, strict, live)
+	}, strict, live, activeCredentialFixture{})
 	if err != nil {
 		t.Fatal(err)
 	}

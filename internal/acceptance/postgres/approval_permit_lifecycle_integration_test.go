@@ -195,7 +195,7 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 					TenantID:         resolved.TenantID, Audience: resolved.Audience, ClientRoot: root,
 				},
 				ToolBindingDigest: resolved.ToolBindingDigest,
-			}, strict, live)
+			}, strict, live, activeCredentialFixture{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -398,4 +398,11 @@ func TestApprovalRevokedAfterPermitCommit(t *testing.T) {
 	if hookCalls != 1 || permits != 1 || evidence != 1 || intents != 0 || events != 3 {
 		t.Fatalf("unexpected durable history: commits=%d permits=%d evidence=%d intents=%d events=%d", hookCalls, permits, evidence, intents, events)
 	}
+}
+
+// activeCredentialFixture is test-only; it is not an independent registry.
+type activeCredentialFixture struct{}
+
+func (activeCredentialFixture) ReadCurrentCredential(_ context.Context, scope executorpep.CredentialScope) (executorpep.CredentialObservation, error) {
+	return executorpep.CredentialObservation{Scope: scope, Revision: 1, ValidUntil: time.Now().Add(25 * time.Second)}, nil
 }

@@ -144,6 +144,21 @@ jobs:
           done
           grep -F 'GUARD_RESOLVED_EXECUTOR_CREDENTIAL_CANDIDATE_PASS mtls=real same_spiffe_distinct_leaf=true rotation=verified revoked=denied mid_read_revocation=denied outage=denied binding_drift=denied registry=fixture effect=absent production=false' "$log"
           if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
+      - name: Require independent executor credential read candidate evidence
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          test -n "$GUARD_PG_DSN"
+          log="$RUNNER_TEMP/executor-credential-remote.log"
+          go test -race -count=1 -v ./internal/admission -run '^TestExecutorCredentialReadBoundaryPostgresMTLS$' | tee "$log"
+          for phase in active unknown_same_spiffe_leaf rotated_old_revoked rotated_new_active wrong_binding wrong_root wrong_leaf wrong_audience replay duplicate expired_receipt oversized_ttl invalid_revision inactive_receipt registry_acl_outage final_revision_drift final_revocation wrong_registry_identity; do
+            grep -F -- "--- PASS: TestExecutorCredentialReadBoundaryPostgresMTLS/$phase (" "$log"
+          done
+          grep -F 'GUARD_EXECUTOR_CREDENTIAL_REMOTE_READ_CANDIDATE_PASS mtls=real postgres=real registry=fixture reader=select_only challenge=fresh rotation=verified revoked=denied final_drift=denied acl_outage=denied effect=absent production=false' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
       - name: Require exact-source original identity PostgreSQL candidate evidence
         shell: bash
         env:

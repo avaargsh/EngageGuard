@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"regexp"
+	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/action"
 )
@@ -37,7 +39,8 @@ type ResolvedBinding struct {
 var resolvedBindingDigestRE = regexp.MustCompile("^[0-9a-f]{64}$")
 
 // ResolvedLiveAuthority must independently re-read all current authorities,
-// including capability, approval, risk and exact executor credential revocation.
+// including capability, approval and risk. The separate CredentialAuthority
+// must read exact executor credential and tool binding state.
 // An old Permit, SPIFFE name or caller-supplied ActionHash is not sufficient.
 type ResolvedLiveAuthority interface {
 	VerifyResolvedCurrent(context.Context, ExecutorCredential, string, string, action.ActionRequest) error
@@ -46,13 +49,14 @@ type ResolvedLiveAuthority interface {
 // ResolvedGate is a necessary-only preflight for ActionRequest v1.
 // It has no provider client, Permit issuer or effect dispatch interface.
 type ResolvedGate struct {
-	binding ResolvedBinding
-	ledger  ResolvedLedger
-	live    ResolvedLiveAuthority
+	binding    ResolvedBinding
+	ledger     ResolvedLedger
+	live       ResolvedLiveAuthority
+	credential CredentialAuthority
 }
 
-func NewResolvedGate(binding ResolvedBinding, ledger ResolvedLedger, live ResolvedLiveAuthority) (*ResolvedGate, error) {
-	if missingAuthority(ledger) || missingAuthority(live) || !resolvedBindingDigestRE.MatchString(binding.ToolBindingDigest) {
+func NewResolvedGate(binding ResolvedBinding, ledger ResolvedLedger, live ResolvedLiveAuthority, credential CredentialAuthority) (*ResolvedGate, error) {
+	if missingAuthority(ledger) || missingAuthority(live) || missingAuthority(credential) || !resolvedBindingDigestRE.MatchString(binding.ToolBindingDigest) {
 		return nil, ErrUnavailable
 	}
 	pinned, err := pinBinding(binding.Binding)
@@ -60,7 +64,7 @@ func NewResolvedGate(binding ResolvedBinding, ledger ResolvedLedger, live Resolv
 		return nil, err
 	}
 	binding.Binding = pinned
-	return &ResolvedGate{binding: binding, ledger: ledger, live: live}, nil
+	return &ResolvedGate{binding: binding, ledger: ledger, live: live, credential: credential}, nil
 }
 
 func verifiedExecutorCredential(binding Binding, peer *tls.ConnectionState) (ExecutorCredential, bool) {
@@ -84,7 +88,7 @@ func cloneResolved(a action.ActionRequest) action.ActionRequest {
 // authority implementations. The final observation is not atomic with a
 // later effect. Missing, revoked or uncertain authority must fail closed.
 func (g *ResolvedGate) Check(ctx context.Context, peer *tls.ConnectionState, permitID, attemptID string, resolved action.ActionRequest) error {
-	if g == nil || missingAuthority(g.ledger) || missingAuthority(g.live) || ctx == nil {
+	if g == nil || missingAuthority(g.ledger) || missingAuthority(g.live) || missingAuthority(g.credential) || ctx == nil {
 		return ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {
@@ -110,10 +114,47 @@ func (g *ResolvedGate) Check(ctx context.Context, peer *tls.ConnectionState, per
 		current, ok := verifiedExecutorCredential(g.binding.Binding, peer)
 		return ok && current == credential
 	}
+	scope := CredentialScope{
+		Credential: credential, TenantID: resolved.TenantID, Audience: resolved.Audience,
+		ToolBindingDigest: resolved.ToolBindingDigest,
+	}
+	var first CredentialObservation
+	var deadline time.Time
+	observeCredential := func() error {
+		if err := ctx.Err(); err != nil {
+			return ErrUnavailable
+		}
+		if !unchanged() {
+			return ErrLiveDenied
+		}
+		observation, err := g.credential.ReadCurrentCredential(ctx, scope)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return ErrUnavailable
+		}
+		now := time.Now()
+		if !unchanged() || !observation.Current(scope, now) {
+			return ErrLiveDenied
+		}
+		if first.Revision == 0 {
+			first = observation
+			deadline = observation.ValidUntil
+		} else if observation.Revision != first.Revision || !now.Before(deadline) {
+			return ErrLiveDenied
+		} else if observation.ValidUntil.Before(deadline) {
+			deadline = observation.ValidUntil
+		}
+		return nil
+	}
 	if err := checkFresh(ctx, peer, g.binding.Binding,
 		func() error {
 			if !unchanged() {
 				return ErrLiveDenied
+			}
+			if err := observeCredential(); err != nil {
+				return err
 			}
 			return g.live.VerifyResolvedCurrent(ctx, credential, permitID, attemptID, cloneResolved(resolved))
 		},
@@ -125,7 +166,15 @@ func (g *ResolvedGate) Check(ctx context.Context, peer *tls.ConnectionState, per
 		}); err != nil {
 		return err
 	}
-	if !unchanged() {
+	// Fence the final ledger observation with a third fresh credential read.
+	// This is still not atomic with any subsequent external effect.
+	if err := observeCredential(); err != nil {
+		if errors.Is(err, ErrLiveDenied) {
+			return fmt.Errorf("%w: credential authority denied: %w", ErrBlocked, err)
+		}
+		return fmt.Errorf("%w: credential authority unavailable: %w", ErrUnavailable, err)
+	}
+	if !unchanged() || !time.Now().Before(deadline) {
 		return ErrBlocked
 	}
 	if err := ctx.Err(); err != nil {

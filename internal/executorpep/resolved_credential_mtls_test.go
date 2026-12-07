@@ -75,7 +75,7 @@ func TestResolvedGateExactCredentialLifecycleOverMTLS(t *testing.T) {
 	g, err := NewResolvedGate(ResolvedBinding{
 		Binding:           Binding{ExecutorSPIFFEID: goodExecutorID, TenantID: a.TenantID, Audience: a.Audience, ClientRoot: clientCA.cert},
 		ToolBindingDigest: a.ToolBindingDigest,
-	}, f, f)
+	}, f, f, activeCredentialFixture{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestResolvedGateRejectsChangedPeerCredentialDuringRead(t *testing.T) {
 	g, err := NewResolvedGate(ResolvedBinding{
 		Binding:           Binding{ExecutorSPIFFEID: goodExecutorID, TenantID: a.TenantID, Audience: a.Audience, ClientRoot: ca.cert},
 		ToolBindingDigest: a.ToolBindingDigest,
-	}, s, s)
+	}, s, s, activeCredentialFixture{})
 	if err != nil {
 		t.Fatal(err)
 	}

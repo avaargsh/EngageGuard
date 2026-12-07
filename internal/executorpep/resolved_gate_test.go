@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/action"
 )
@@ -92,7 +93,7 @@ func TestResolvedGateFreshExactActionAndCancellation(t *testing.T) {
 			if tc.cancel {
 				s.cancel = cancel
 			}
-			g, err := NewResolvedGate(binding, s, s)
+			g, err := NewResolvedGate(binding, s, s, activeCredentialFixture{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -121,20 +122,27 @@ func TestResolvedGateRejectsIdentityAndMissingSources(t *testing.T) {
 	}
 	s := &resolvedSources{}
 	var nilSources *resolvedSources
-	if _, err := NewResolvedGate(binding, nilSources, s); !errors.Is(err, ErrUnavailable) {
+	if _, err := NewResolvedGate(binding, nilSources, s, activeCredentialFixture{}); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("typed nil ledger accepted")
 	}
-	if _, err := NewResolvedGate(binding, s, nil); !errors.Is(err, ErrUnavailable) {
+	if _, err := NewResolvedGate(binding, s, nil, activeCredentialFixture{}); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("missing live authority accepted")
+	}
+	if _, err := NewResolvedGate(binding, s, s, nil); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("missing credential authority accepted")
+	}
+	var nilCredential *activeCredentialFixture
+	if _, err := NewResolvedGate(binding, s, s, nilCredential); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("typed nil credential authority accepted")
 	}
 	for _, digest := range []string{"", strings.Repeat("D", 64), strings.Repeat("d", 63), strings.Repeat("g", 64)} {
 		bad := binding
 		bad.ToolBindingDigest = digest
-		if _, err := NewResolvedGate(bad, s, s); !errors.Is(err, ErrUnavailable) {
+		if _, err := NewResolvedGate(bad, s, s, activeCredentialFixture{}); !errors.Is(err, ErrUnavailable) {
 			t.Fatal("missing or malformed operator tool binding accepted")
 		}
 	}
-	g, err := NewResolvedGate(binding, s, s)
+	g, err := NewResolvedGate(binding, s, s, activeCredentialFixture{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,4 +166,11 @@ func TestResolvedGateRejectsIdentityAndMissingSources(t *testing.T) {
 	if len(s.order) != 0 {
 		t.Fatal("invalid input reached authorities")
 	}
+}
+
+// activeCredentialFixture is test-only; it is not an independent registry.
+type activeCredentialFixture struct{}
+
+func (activeCredentialFixture) ReadCurrentCredential(_ context.Context, scope CredentialScope) (CredentialObservation, error) {
+	return CredentialObservation{Scope: scope, Revision: 1, ValidUntil: time.Now().Add(25 * time.Second)}, nil
 }

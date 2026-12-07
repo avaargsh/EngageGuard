@@ -382,7 +382,7 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 			Audience: resolved.Audience, ClientRoot: root,
 		},
 		ToolBindingDigest: resolved.ToolBindingDigest,
-	}, strict, live)
+	}, strict, live, activeCredentialFixture{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,4 +479,11 @@ type liveReviewerExecutorAuthority func(context.Context, executorpep.ExecutorCre
 
 func (f liveReviewerExecutorAuthority) VerifyResolvedCurrent(ctx context.Context, peer executorpep.ExecutorCredential, permitID, attemptID string, a action.ActionRequest) error {
 	return f(ctx, peer, permitID, attemptID, a)
+}
+
+// activeCredentialFixture is test-only; it is not an independent registry.
+type activeCredentialFixture struct{}
+
+func (activeCredentialFixture) ReadCurrentCredential(_ context.Context, scope executorpep.CredentialScope) (executorpep.CredentialObservation, error) {
+	return executorpep.CredentialObservation{Scope: scope, Revision: 1, ValidUntil: time.Now().Add(25 * time.Second)}, nil
 }

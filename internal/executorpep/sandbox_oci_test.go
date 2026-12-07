@@ -37,7 +37,7 @@ func TestOCIStartGateRejectsWrongAudienceAndInvalidObjectBeforeReads(t *testing.
 			Audience: "trusted-workspace-executor", ClientRoot: ca.cert,
 		},
 		ToolBindingDigest: a.ToolBindingDigest,
-	}, s, s)
+	}, s, s, activeCredentialFixture{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func TestOCIStartGateRejectsWrongAudienceAndInvalidObjectBeforeReads(t *testing.
 			Audience: action.SandboxOCIStartAudience, ClientRoot: ca.cert,
 		},
 		ToolBindingDigest: a.ToolBindingDigest,
-	}, s, s)
+	}, s, s, activeCredentialFixture{})
 	if err != nil {
 		t.Fatal(err)
 	}
