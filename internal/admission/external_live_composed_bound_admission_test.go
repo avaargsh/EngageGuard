@@ -213,6 +213,7 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 		}
 		request(badBody, "forged-plan-key", http.StatusForbidden)
 		verify(id)
+		qualifyOriginalIdentityReviewSource(t, ctx, source, resolver, clientCA, verifier, principal, submission, id, phase)
 		file, err := os.OpenFile(receiptPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {
 			t.Fatal("cannot publish unique original operation receipt")
@@ -233,6 +234,7 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 		request(body, key, http.StatusForbidden)
 		request(body, "revoked-fresh-key", http.StatusForbidden)
 		verify(id)
+		qualifyOriginalIdentityReviewSource(t, ctx, source, resolver, clientCA, verifier, principal, submission, id, phase)
 		t.Logf("GUARD_LIVE_BOUND_AUTHORITY_CANDIDATE_PASS phase=revoked run=%s operation=%s replay=denied fresh=denied original_preserved=true records=1 production=false", submission.RunID, id)
 	default:
 		t.Fatal("bound admission phase must be verified or revoked")
@@ -241,4 +243,159 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 
 func acceptedOperationID(id string) bool {
 	return canonicalSafetyRunID.MatchString(id)
+}
+
+// Only the remaining ActionRequest fields are synthetic. The accepted source,
+// original Actor/Workload, configured binding, Run/Attempt/Turn and four
+// live authority checks are the same as the bound admission test above.
+func qualifyOriginalIdentityReviewSource(t *testing.T, ctx context.Context, reader *postgres.OriginalIdentityCandidateReader, resolver *SPIFFEMTLSResolver, clientCA *x509.Certificate, verifier *ComposedRunVerifier, principal Principal, submission action.ActionSubmission, operation, phase string) {
+	t.Helper()
+	fixture := currentReviewBindings{
+		HumanSubjectID:    "review-human-fixture",
+		ContractSHA256:    strings.Repeat("a", 64),
+		ToolBindingDigest: strings.Repeat("b", 64),
+		PolicyVersion:     "review-policy-fixture",
+		Audience:          "review-audience-fixture",
+	}
+	calls := 0
+	resolve := func(_ context.Context, p Principal, live verifiedRunAuthority, op postgres.Operation, got action.ActionSubmission) (currentReviewBindings, error) {
+		calls++
+		if p != principal || live.Run.RunID != submission.RunID || live.Execution.RunID != submission.RunID ||
+			live.Run.AgentID != live.Execution.AgentID || op.OperationID != operation ||
+			got.RunID != submission.RunID || got.PlanHash != submission.PlanHash {
+			t.Fatal("remaining binding resolver did not receive original principal and live Run")
+		}
+		return fixture, nil
+	}
+	source, err := newOriginalIdentityReviewActionSource(reader, resolver, verifier, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := source.ReadAcceptedSubmission(ctx, principal.TenantID, operation)
+	if err != nil || accepted.Operation.OperationID != operation {
+		t.Fatalf("attested review source read failed: %v", err)
+	}
+	expectDenied := func(candidate *originalIdentityReviewActionSource, input postgres.AcceptedSubmission) {
+		t.Helper()
+		before := calls
+		got, err := candidate.ResolveReviewAction(ctx, input)
+		if !errors.Is(err, ErrForbidden) || got.OperationID != "" || calls != before {
+			t.Fatalf("expected denial before residual binding lookup: %v calls=%d->%d", err, before, calls)
+		}
+	}
+	switch phase {
+	case "verified":
+		if fixture.HumanSubjectID == principal.SubjectID {
+			t.Fatal("fixture must distinguish human and transport subjects")
+		}
+		run, err := verifier.run.GetRunSafetySnapshot(ctx, principal.TenantID, submission.RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := action.ActionRequest{
+			SchemaVersion:     "action-request.v1",
+			TenantID:          principal.TenantID,
+			SubjectID:         fixture.HumanSubjectID,
+			ActorID:           principal.ActorID,
+			WorkloadID:        principal.WorkloadID,
+			AgentID:           run.AgentID,
+			RunID:             submission.RunID,
+			DecisionID:        submission.DecisionID,
+			PlanID:            submission.PlanID,
+			PlanHash:          submission.PlanHash,
+			StepID:            submission.StepID,
+			OperationID:       operation,
+			Capability:        action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: fixture.ContractSHA256},
+			ResourceRef:       submission.ResourceRef,
+			Arguments:         submission.Arguments,
+			ToolBindingDigest: fixture.ToolBindingDigest,
+			PolicyVersion:     fixture.PolicyVersion,
+			Audience:          fixture.Audience,
+		}
+		hash, err := action.ActionHash(expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := source.ResolveReviewAction(ctx, accepted)
+		if err != nil || !action.ApprovalMatchesActionHash(hash, got) || calls != 1 {
+			t.Fatalf("original review action not bound to exact expected hash: %v calls=%d", err, calls)
+		}
+		evidence, err := NewReviewerActionEvidenceResolver(source, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := ReviewerActionEvidenceRequest{
+			SchemaVersion:   ReviewerActionEvidenceSchema,
+			RequestID:       "22222222-2222-4222-8222-222222222222",
+			Challenge:       strings.Repeat("d", 32),
+			IssuerPrincipal: "issuer-fixture",
+			Intent: ReviewerActionEvidenceIntent{
+				TenantID:       principal.TenantID,
+				ProjectID:      "project-fixture",
+				PrincipalID:    "reviewer-fixture",
+				ClientID:       "client-fixture",
+				OperationID:    operation,
+				ActionHash:     hash,
+				Permission:     "approval.decide",
+				PolicyRevision: fixture.PolicyVersion,
+				Command:        "issue",
+				ExpiresAt:      time.Now().UTC().Add(time.Minute),
+			},
+		}
+		receipt, err := evidence.ResolveReviewerActionEvidence(ctx, q)
+		if err != nil || receipt.Status != "VERIFIED" || receipt.Request != q || calls != 3 {
+			t.Fatalf("review evidence did not independently reconstruct original action twice: %v calls=%d", err, calls)
+		}
+		bad := accepted
+		bad.Raw = append(append([]byte(nil), accepted.Raw...), ' ')
+		expectDenied(source, bad)
+		bad = accepted
+		bad.Operation.SubmissionKey = "forged-key"
+		expectDenied(source, bad)
+		bad = accepted
+		bad.Operation.TenantID = "foreign-review-tenant"
+		expectDenied(source, bad)
+		bad = accepted
+		bad.Operation.OperationID = "99999999-9999-4999-8999-999999999999"
+		expectDenied(source, bad)
+		if _, err := source.ReadAcceptedSubmission(ctx, principal.TenantID, bad.Operation.OperationID); !errors.Is(err, postgres.ErrSnapshotMissing) {
+			t.Fatalf("missing source did not fail closed: %v", err)
+		}
+		for _, field := range []string{"actor", "workload", "transport_subject", "root"} {
+			changed := principal
+			root := clientCA
+			switch field {
+			case "actor":
+				changed.ActorID = "changed-review-actor"
+			case "workload":
+				changed.WorkloadID = "changed-review-workload"
+			case "transport_subject":
+				changed.SubjectID = "changed-review-subject"
+			case "root":
+				root, _, _ = newTestTransportCA(t)
+			}
+			rebound, err := NewSPIFFEMTLSResolver("platform.example", map[string]Principal{runtimeSPIFFE: changed}, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidate, err := newOriginalIdentityReviewActionSource(reader, rebound, verifier, resolve)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expectDenied(candidate, accepted)
+		}
+		if _, err := newOriginalIdentityReviewActionSource(reader, resolver, verifier, nil); !errors.Is(err, ErrAuthorityUnavailable) {
+			t.Fatal("missing current bindings resolver must not construct an action source")
+		}
+		t.Logf("GUARD_ORIGINAL_REVIEW_SOURCE_CANDIDATE_PASS phase=verified run=%s operation=%s identity=attested authority=live remaining_bindings=fixture evidence=verified mismatches=denied production=false", submission.RunID, operation)
+	case "revoked":
+		expectDenied(source, accepted)
+		again, err := source.ReadAcceptedSubmission(ctx, principal.TenantID, operation)
+		if err != nil || again.Operation != accepted.Operation || string(again.Raw) != string(accepted.Raw) {
+			t.Fatal("revocation changed historical accepted evidence")
+		}
+		t.Logf("GUARD_ORIGINAL_REVIEW_SOURCE_CANDIDATE_PASS phase=revoked run=%s operation=%s resolution=denied historical_read=preserved remaining_bindings=not_called production=false", submission.RunID, operation)
+	default:
+		t.Fatal("unexpected review source phase")
+	}
 }

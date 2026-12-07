@@ -108,27 +108,43 @@ func validRuntimeIdentity(value string) bool {
 func (v *ComposedRunVerifier) VerifySubmission(
 	ctx context.Context, principal Principal, submission action.ActionSubmission,
 ) error {
+	_, err := v.verifySubmission(ctx, principal, submission)
+	return err
+}
+
+// Only returned after both Runtime reads and the other independent authority
+// checks succeed. Internal review resolution can use these observed selectors
+// instead of inventing its own Run/Attempt/Turn binding.
+type verifiedRunAuthority struct {
+	Run       RunSafetySnapshot
+	Execution RuntimeExecutionAuthoritySnapshot
+}
+
+func (v *ComposedRunVerifier) verifySubmission(
+	ctx context.Context, principal Principal, submission action.ActionSubmission,
+) (verifiedRunAuthority, error) {
+	var zero verifiedRunAuthority
 	if v == nil || nilAuthority(v.run) || nilAuthority(v.decision) ||
 		nilAuthority(v.execution) || nilAuthority(v.capability) || ctx == nil {
-		return ErrAuthorityUnavailable
+		return zero, ErrAuthorityUnavailable
 	}
 	if principal.ServiceID != "agent-runtime" ||
 		!validIdentity(principal.TenantID) || !validIdentity(principal.SubjectID) ||
 		!validIdentity(principal.ActorID) || !validIdentity(principal.WorkloadID) {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 	if err := submission.Validate(); err != nil {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%w: request context canceled: %w", ErrAuthorityUnavailable, err)
+		return zero, fmt.Errorf("%w: request context canceled: %w", ErrAuthorityUnavailable, err)
 	}
 
 	// Always ask Runtime for the current Run, including on duplicate submission
 	// keys. No caller-provided snapshot or previously accepted state is reused.
 	snapshot, err := v.run.GetRunSafetySnapshot(ctx, principal.TenantID, submission.RunID)
 	if err != nil {
-		return verifyAuthorityFailure("Runtime Run", err)
+		return zero, verifyAuthorityFailure("Runtime Run", err)
 	}
 	if snapshot.TenantID != principal.TenantID || snapshot.RunID != submission.RunID ||
 		!validRuntimeIdentity(snapshot.AgentID) ||
@@ -136,24 +152,24 @@ func (v *ComposedRunVerifier) VerifySubmission(
 		!validRuntimeIdentity(snapshot.SessionID) ||
 		snapshot.Status != "RUNNING" || snapshot.BreakerState != "CLOSED" ||
 		snapshot.BreakerEpoch == 0 || snapshot.BreakerVersion == 0 {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 	const maxInt64 = uint64(1<<63 - 1)
 	if snapshot.BreakerEpoch > maxInt64 || snapshot.BreakerVersion > maxInt64 {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 
 	// Decision is a provenance verifier only. Its Attempt/Turn values are
 	// selectors and cannot authorize an action or replace Runtime authority.
 	receipt, err := v.decision.VerifyDecisionPlanStepReceipt(ctx, principal, snapshot, submission)
 	if err != nil {
-		return verifyAuthorityFailure("Decision/Plan/Step", err)
+		return zero, verifyAuthorityFailure("Decision/Plan/Step", err)
 	}
 	if receipt.RunID != submission.RunID ||
 		!canonicalSafetyRunID.MatchString(receipt.RunID) ||
 		!canonicalSafetyRunID.MatchString(receipt.RunAttemptID) ||
 		!canonicalSafetyRunID.MatchString(receipt.TurnID) {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 
 	// Independently resolve the exact Run/Attempt/Turn from Runtime. Compare
@@ -162,10 +178,10 @@ func (v *ComposedRunVerifier) VerifySubmission(
 		ctx, principal.TenantID, submission.RunID, receipt.TurnID,
 	)
 	if err != nil {
-		return verifyAuthorityFailure("Runtime Attempt/Turn", err)
+		return zero, verifyAuthorityFailure("Runtime Attempt/Turn", err)
 	}
 	if err := execution.validate(principal.TenantID, submission.RunID, receipt.TurnID); err != nil {
-		return err
+		return zero, err
 	}
 	if execution.RunAttemptID != receipt.RunAttemptID ||
 		execution.AgentID != snapshot.AgentID ||
@@ -175,13 +191,13 @@ func (v *ComposedRunVerifier) VerifySubmission(
 		execution.BreakerState != snapshot.BreakerState ||
 		execution.BreakerEpoch != int64(snapshot.BreakerEpoch) ||
 		execution.BreakerVersion != int64(snapshot.BreakerVersion) {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 
 	// ACP policy is checked only after the canonical Runtime Attempt/Turn
 	// pair is established. It is not allowed to supply or change that pair.
 	if err := v.capability.VerifyCapabilityAccess(ctx, principal, snapshot, submission); err != nil {
-		return verifyAuthorityFailure("ACP capability/policy", err)
+		return zero, verifyAuthorityFailure("ACP capability/policy", err)
 	}
 
 	// Postflight both authority reads. This narrows (but cannot eliminate) a
@@ -189,27 +205,27 @@ func (v *ComposedRunVerifier) VerifySubmission(
 	// still fence the exact effect atomically at the protected boundary.
 	postflight, err := v.run.GetRunSafetySnapshot(ctx, principal.TenantID, submission.RunID)
 	if err != nil {
-		return verifyAuthorityFailure("Runtime Run postflight", err)
+		return zero, verifyAuthorityFailure("Runtime Run postflight", err)
 	}
 	if postflight != snapshot {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 	postflightExecution, err := v.execution.GetGuardExecutionAuthority(
 		ctx, principal.TenantID, submission.RunID, receipt.TurnID,
 	)
 	if err != nil {
-		return verifyAuthorityFailure("Runtime Attempt/Turn postflight", err)
+		return zero, verifyAuthorityFailure("Runtime Attempt/Turn postflight", err)
 	}
 	if err := postflightExecution.validate(principal.TenantID, submission.RunID, receipt.TurnID); err != nil {
-		return err
+		return zero, err
 	}
 	if postflightExecution != execution {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%w: postflight context canceled: %w", ErrAuthorityUnavailable, err)
+		return zero, fmt.Errorf("%w: postflight context canceled: %w", ErrAuthorityUnavailable, err)
 	}
-	return nil
+	return verifiedRunAuthority{Run: snapshot, Execution: execution}, nil
 }
 
 func verifyAuthorityFailure(phase string, err error) error {

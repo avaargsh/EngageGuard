@@ -191,6 +191,12 @@ jobs:
           assert "GUARD_LIVE_BOUND_AUTHORITY_CONTROLLER_PASS operation=" + next(iter(operations)) + " operations=1 snapshots=1 identities=1 outbox=1 permits=0 production=false" in raw
           assert "--- PASS: TestExternalLiveBoundAdmissionController " in raw
           print("GUARD_BOUND_AUTHORITY_SAME_OPERATION_GATE_PASS run=" + next(iter(runs)) + " operation=" + next(iter(operations)) + " production=false")
+          review = re.findall(r'GUARD_ORIGINAL_REVIEW_SOURCE_CANDIDATE_PASS phase=(verified|revoked) run=([0-9a-f-]{36}) operation=([0-9a-f-]{36}) ', raw)
+          assert len(review) == 2 and {phase for phase, _, _ in review} == {"verified", "revoked"}, review
+          assert {run for _, run, _ in review} == runs and {op for _, _, op in review} == operations, review
+          assert "identity=attested authority=live remaining_bindings=fixture evidence=verified mismatches=denied production=false" in raw
+          assert "resolution=denied historical_read=preserved remaining_bindings=not_called production=false" in raw
+          print("GUARD_ORIGINAL_REVIEW_SOURCE_SAME_OPERATION_GATE_PASS run=" + next(iter(runs)) + " operation=" + next(iter(operations)) + " remaining_bindings=fixture production=false")
           PY
 
   reviewer-authority:
