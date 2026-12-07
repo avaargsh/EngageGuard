@@ -36,7 +36,7 @@ jobs:
         with:
           repository: avaargsh/agent-control-panel
           path: acp
-          ref: 424ca92d16c481aac61d5f00379b72d481a2ca18
+          ref: 7c2a0f8d4730b5ed8cac433f63eee9817f3ef917
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: avaargsh/agent-decision
-          ref: cefa650c76576a53551482c4584786b0a79ef289
+          ref: 9316d24cdccc1083b15284d68e49d80f0b15674b
           path: decision
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -65,10 +65,10 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          test "$(git -C acp rev-parse HEAD)" = '424ca92d16c481aac61d5f00379b72d481a2ca18'
+          test "$(git -C acp rev-parse HEAD)" = '7c2a0f8d4730b5ed8cac433f63eee9817f3ef917'
           test "$(git -C issuer-fixture rev-parse HEAD)" = '5b0109cbafcf659f2230f7a38fc560b8644332a9'
           test "$(git -C runtime-api rev-parse HEAD)" = '280ab99c9844645da0518fe8b775d22827bad624'
-          test "$(git -C decision rev-parse HEAD)" = 'cefa650c76576a53551482c4584786b0a79ef289'
+          test "$(git -C decision rev-parse HEAD)" = '9316d24cdccc1083b15284d68e49d80f0b15674b'
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
           git -C guard rev-parse HEAD
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
@@ -103,9 +103,12 @@ jobs:
           test ! -e "acp/$driver"
           cp "guard/testdata/interop/acp_guard_execution_live_test.go" "acp/$driver"
           cmp "guard/testdata/interop/acp_guard_execution_live_test.go" "acp/$driver"
-          test "$(git -C acp diff --name-only | sort)" = "$(printf '%s\n' internal/runtimeinspect/cross_service_process_test.go internal/runtimeinspect/live_runtime_decision_test.go internal/runtimeinspect/live_execution_authority_test.go internal/authorityhttp/guard_capability.go internal/authorityhttp/publication.go internal/authorityhttp/publication_test.go cmd/acp-authority-api/main.go | sort)"
+          test "$(git -C acp ls-files --others --exclude-standard)" = "$driver"
+          test -z "$(git -C runtime-api ls-files --others --exclude-standard)"
+          test -z "$(git -C decision ls-files --others --exclude-standard)"
+          test "$(git -C acp diff --name-only | sort)" = "$(printf '%s\n' internal/runtimeinspect/cross_service_process_test.go internal/runtimeinspect/live_runtime_decision_test.go internal/runtimeinspect/live_execution_authority_test.go cmd/acp-authority-api/main.go | sort)"
           test "$(git -C runtime-api diff --name-only)" = 'internal/store/postgres/decision_checkpoint_temporal_e2e_test.go'
-          test "$(git -C decision diff --name-only | sort)" = "$(printf '%s\n' internal/evidenceauthority/external_live_decision_test.go internal/decision/acp_publication.go internal/decision/acp_publication_external_test.go | sort)"
+          test "$(git -C decision diff --name-only)" = 'internal/evidenceauthority/external_live_decision_test.go'
           for repo in acp runtime-api decision; do git -C "$repo" diff --check; done
       - name: Create separate authoritative databases
         env:
@@ -119,10 +122,24 @@ jobs:
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE guard_ci'
       - name: Validate ACP candidate Release tool binding
         working-directory: acp
-        run: go test -race -count=1 -v ./internal/authorityhttp -run '^TestCandidateReleaseToolBinding$'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/acp-candidate-binding.log"
+          go test -race -count=1 -v ./internal/authorityhttp -run '^(TestCandidateReleaseToolBinding|TestGuardReviewCapabilityCandidatesOverMTLS|TestGuardReadEndpointsRejectCancelledSuccessfulAuthorityReadOverMTLS)$' | tee "$log"
+          for test in TestCandidateReleaseToolBinding TestGuardReviewCapabilityCandidatesOverMTLS TestGuardReadEndpointsRejectCancelledSuccessfulAuthorityReadOverMTLS; do
+            grep -F -- "--- PASS: $test (" "$log"
+          done
+          grep -F 'ACP_CANDIDATE_RELEASE_TOOL_BINDING_PASS exact_tuple=true legacy_no_binding=true invalid_denied=true executor=not_verified' "$log"
       - name: Validate independent Decision candidate Release tool binding
         working-directory: decision
-        run: go test -race -count=1 -v ./internal/decision -run '^TestCandidateACPToolBinding$'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/decision-candidate-binding.log"
+          go test -race -count=1 -v ./internal/decision -run '^TestVerifyACPCandidateToolBindingRelease$' | tee "$log"
+          grep -F -- '--- PASS: TestVerifyACPCandidateToolBindingRelease (' "$log"
+          grep -F 'DECISION_CANDIDATE_RELEASE_TOOL_BINDING_PASS independent_signed_validation=true invalid_denied=true legacy_contract_unchanged=true executor=not_verified' "$log"
       - name: Compile actual ACP authority API
         working-directory: acp
         run: go build -trimpath -o "$RUNNER_TEMP/acp-authority-api" ./cmd/acp-authority-api
