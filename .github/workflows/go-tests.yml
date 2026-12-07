@@ -140,9 +140,10 @@ jobs:
           for name in TestOriginalRuntimeIdentitySchemaCandidate TestOriginalRuntimeIdentityAtomicAcceptanceCandidate TestOriginalIdentityLegacyAdmissionFenceCandidate TestOriginalIdentityCatalogDriftCandidate TestOriginalIdentityIndependentDatabaseRolesCandidate; do
             grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/original-identity.log"
           done
-          for marker in SCHEMA TRANSACTION LEGACY_FENCE CATALOG ROLE TX_ROLE READER ADAPTER; do
+          for marker in SCHEMA TRANSACTION LEGACY_FENCE CATALOG ROLE TX_ROLE READER ADAPTER MIDTX_DCL; do
             grep -F "GUARD_ORIGINAL_IDENTITY_${marker}_CANDIDATE_PASS" "$RUNNER_TEMP/original-identity.log"
           done
+          grep -F -- '--- PASS: TestOriginalIdentityIndependentDatabaseRolesCandidate/mid_transaction_dcl (' "$RUNNER_TEMP/original-identity.log"
           if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-identity.log"; then exit 1; fi
           go test -race -count=1 -v ./internal/admission -run '^TestBoundAdmissionIdentityCandidate$' | tee "$RUNNER_TEMP/original-bound-admission.log"
           grep -F -- '--- PASS: TestBoundAdmissionIdentityCandidate (' "$RUNNER_TEMP/original-bound-admission.log"
