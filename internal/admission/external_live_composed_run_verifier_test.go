@@ -151,7 +151,7 @@ func TestExternalLiveComposedRunVerifier(t *testing.T) {
 	if !validIdentity(principal.SubjectID) || !validIdentity(principal.ActorID) || !validIdentity(principal.WorkloadID) {
 		t.Fatal("invalid principal fixture")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	got := verifier.VerifySubmission(ctx, principal, submission)
 	switch expect {
