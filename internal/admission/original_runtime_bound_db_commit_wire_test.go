@@ -113,9 +113,14 @@ func TestOriginalIdentityDatabaseCommitWireLossCandidate(t *testing.T) {
 			dial := cfg.DialFunc
 			connected := make(chan *commitWireFault, 1)
 			var dialCount atomic.Int32
+			var loginAttempts atomic.Int32
+			var cleanupDone <-chan struct{}
 			cfg.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+				// pgx asyncClose invokes CancelRequest through this same
+				// DialFunc. That is a separate cleanup socket, not a new
+				// database/sql session. BeforeConnect below fences logins.
 				if dialCount.Add(1) != 1 {
-					return nil, errors.New("unexpected fault connection retry")
+					return dial(ctx, network, address)
 				}
 				conn, err := dial(ctx, network, address)
 				if err != nil {
@@ -130,7 +135,17 @@ func TestOriginalIdentityDatabaseCommitWireLossCandidate(t *testing.T) {
 				}
 				return fault, nil
 			}
-			pool := stdlib.OpenDB(*cfg)
+			pool := stdlib.OpenDB(*cfg,
+				stdlib.OptionBeforeConnect(func(_ context.Context, _ *pgx.ConnConfig) error {
+					if loginAttempts.Add(1) != 1 {
+						return errors.New("unexpected faulted business session retry")
+					}
+					return nil
+				}),
+				stdlib.OptionAfterConnect(func(_ context.Context, conn *pgx.Conn) error {
+					cleanupDone = conn.PgConn().CleanupDone()
+					return nil
+				}))
 			pool.SetMaxOpenConns(1)
 			defer pool.Close()
 			var pid int
@@ -149,15 +164,27 @@ func TestOriginalIdentityDatabaseCommitWireLossCandidate(t *testing.T) {
 			}
 			op, created, err := adapter.AcceptOriginalIdentity(ctx, identity, name, raw)
 			if err == nil || !strings.Contains(err.Error(), "commit Guard acceptance") ||
-				created || op != (postgres.Operation{}) || !fault.dropped.Load() || fault.sent.Load() == before || dialCount.Load() != 1 {
-				t.Fatalf("fault did not reach exact COMMIT boundary: %+v created=%v err=%v sent=%v dropped=%v",
-					op, created, err, fault.sent.Load(), fault.dropped.Load())
+				created || op != (postgres.Operation{}) || !fault.dropped.Load() || fault.sent.Load() == before || loginAttempts.Load() != 1 {
+				t.Fatalf("fault did not reach exact COMMIT boundary: %+v created=%v err=%v sent=%v dropped=%v logins=%d dials=%d",
+					op, created, err, fault.sent.Load(), fault.dropped.Load(), loginAttempts.Load(), dialCount.Load())
 			}
 			// Wait for the actual faulted backend to terminate before checking
 			// durability, including rollback of the unsent-COMMIT case.
 			if err := pool.Close(); err != nil {
 				t.Fatal(err)
 			}
+			if cleanupDone == nil {
+				t.Fatal("missing pgx cleanup completion channel")
+			}
+			select {
+			case <-cleanupDone:
+			case <-ctx.Done():
+				t.Fatal("pgx async cleanup did not finish")
+			}
+			if loginAttempts.Load() != 1 {
+				t.Fatalf("faulted writer attempted new business session: %d", loginAttempts.Load())
+			}
+			t.Logf("faulted driver cleanup: business_logins=%d transport_dials=%d", loginAttempts.Load(), dialCount.Load())
 			ticker := time.NewTicker(20 * time.Millisecond)
 			defer ticker.Stop()
 			for {
