@@ -123,6 +123,28 @@ jobs:
             exit 1
           fi
 
+      - name: Checkout exact original identity candidate source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Require exact-source original identity PostgreSQL candidate evidence
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          echo "ORIGINAL_IDENTITY_SOURCE_HEAD=$(git rev-parse HEAD)"
+          test -n "$GUARD_PG_DSN"
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^(TestOriginalRuntimeIdentitySchemaCandidate|TestOriginalRuntimeIdentityAtomicAcceptanceCandidate|TestOriginalIdentityLegacyAdmissionFenceCandidate|TestOriginalIdentityCatalogDriftCandidate)$' | tee "$RUNNER_TEMP/original-identity.log"
+          for name in TestOriginalRuntimeIdentitySchemaCandidate TestOriginalRuntimeIdentityAtomicAcceptanceCandidate TestOriginalIdentityLegacyAdmissionFenceCandidate TestOriginalIdentityCatalogDriftCandidate; do
+            grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/original-identity.log"
+          done
+          for marker in SCHEMA TRANSACTION LEGACY_FENCE CATALOG; do
+            grep -F "GUARD_ORIGINAL_IDENTITY_${marker}_CANDIDATE_PASS" "$RUNNER_TEMP/original-identity.log"
+          done
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-identity.log"; then exit 1; fi
+
   local-demo:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
