@@ -33,9 +33,8 @@ func (i originalAdmissionIdentity) valid() bool {
 		originalSPIFFEPattern.MatchString(i.SPIFFEID) && originalRootPattern.MatchString(i.TrustRootSHA256)
 }
 
-// acceptWithOriginalIdentity exercises the shared transaction with candidate
-// DDL in an isolated schema. Do not activate this writer until authenticated
-// admission integration, full catalog attestation and legacy-path fencing.
+// acceptWithOriginalIdentity is the unrestricted schema-owner fixture path
+// for isolated candidate DDL tests. Never wire it to an admission endpoint.
 func (s *Store) acceptWithOriginalIdentity(ctx context.Context, identity originalAdmissionIdentity, key string, raw []byte) (Operation, bool, error) {
 	if s == nil || s.trustedSchema == "" {
 		return Operation{}, false, ErrSchemaDrift
@@ -43,7 +42,7 @@ func (s *Store) acceptWithOriginalIdentity(ctx context.Context, identity origina
 	if !identity.valid() {
 		return Operation{}, false, ErrOriginalIdentityConflict
 	}
-	return s.accept(ctx, identity.TenantID, key, raw, &identity)
+	return s.accept(ctx, identity.TenantID, key, raw, &identity, nil)
 }
 
 // Check the candidate relation on the same physical transaction. This is

@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 )
 
@@ -11,7 +10,7 @@ import (
 // Inspect explicit ACL entries on the identity ledger and its namespace.
 // Other Guard tables have their own authorized consumers and are not subject
 // to this identity-only allowlist. This remains a configuration audit.
-func verifyOriginalIdentityExplicitACLCandidate(ctx context.Context, pool *sql.DB, schema, writer, reader string) error {
+func verifyOriginalIdentityExplicitACLCandidate(ctx context.Context, pool originalIdentityQueryer, schema, writer, reader string) error {
 	var safe bool
 	err := pool.QueryRowContext(ctx, `
 		SELECT EXISTS (
