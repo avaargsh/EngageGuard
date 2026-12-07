@@ -195,7 +195,7 @@ func TestOriginalIdentityProcessRestartCandidate(t *testing.T) {
 		select {
 		case <-ctx.Done():
 			t.Fatal("killed process backend still exists")
-		case <-time.After(20*time.Millisecond):
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
 	verify(initial.Operation)
