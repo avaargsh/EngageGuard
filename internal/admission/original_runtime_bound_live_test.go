@@ -187,6 +187,9 @@ func TestLiveBoundAdmissionCandidate(t *testing.T) {
 		if err == nil || ctx.Err() != nil {
 			t.Fatalf("expected network response loss, not a canceled test: %v", err)
 		}
+		if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+			t.Fatalf("client timed out rather than observing the aborted connection: %v", err)
+		}
 		var rec *httptest.ResponseRecorder
 		select {
 		case rec = <-captured:
