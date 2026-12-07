@@ -19,7 +19,7 @@ import (
 // Copied only into the ephemeral source-pinned ACP test checkout. Start the
 // separately compiled Runtime guard-authority-api, never a replacement
 // HTTP server or a Decision-derived Attempt/Turn observation.
-func startGuardExecutionAuthorityCandidate(t *testing.T, ctx context.Context, dsn, dir, tenant string) []string {
+func startGuardExecutionAuthorityCandidate(t *testing.T, ctx context.Context, dsn, dir, tenant string) ([]string, string) {
 	t.Helper()
 	binary := os.Getenv("ACP_RUNTIME_GUARD_AUTHORITY_BIN")
 	u, err := url.Parse(dsn)
@@ -138,5 +138,5 @@ func startGuardExecutionAuthorityCandidate(t *testing.T, ctx context.Context, ds
 		"DECISION_LIVE_GUARD_COMPOSED_EXECUTION_ROOTS=" + roots,
 		"DECISION_LIVE_GUARD_COMPOSED_EXECUTION_CERT=" + clientCert,
 		"DECISION_LIVE_GUARD_COMPOSED_EXECUTION_KEY=" + clientKey,
-	}
+	}, role
 }
