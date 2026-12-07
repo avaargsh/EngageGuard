@@ -370,6 +370,10 @@ func NewWithTrustedSchema(db *sql.DB, schema string) (*Store, error) {
 // from the untrusted ActionSubmission. Exactly one operation and one outbox
 // event are committed per tenant/key. No external effects occur here.
 func (s *Store) Accept(ctx context.Context, tenantID, submissionKey string, raw []byte) (Operation, bool, error) {
+	return s.accept(ctx, tenantID, submissionKey, raw, nil)
+}
+
+func (s *Store) accept(ctx context.Context, tenantID, submissionKey string, raw []byte, identity *originalAdmissionIdentity) (Operation, bool, error) {
 	if s == nil || s.db == nil {
 		return Operation{}, false, errors.New("Guard admission database unavailable")
 	}
@@ -389,6 +393,11 @@ func (s *Store) Accept(ctx context.Context, tenantID, submissionKey string, raw 
 		return Operation{}, false, fmt.Errorf("begin submission acceptance: %w", err)
 	}
 	defer tx.Rollback()
+	if identity != nil {
+		if err := s.checkOriginalIdentityCandidate(ctx, tx); err != nil {
+			return Operation{}, false, err
+		}
+	}
 
 	op := Operation{TenantID: tenantID, SubmissionKey: submissionKey, SubmissionDigest: digest}
 	err = tx.QueryRowContext(ctx, `
@@ -416,6 +425,11 @@ func (s *Store) Accept(ctx context.Context, tenantID, submissionKey string, raw 
 		if err := readAcceptedBytesTx(ctx, tx, op); err != nil {
 			return Operation{}, false, err
 		}
+		if identity != nil {
+			if err := s.matchOriginalIdentityTx(ctx, tx, op, *identity); err != nil {
+				return Operation{}, false, err
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return Operation{}, false, fmt.Errorf("commit Guard replay read: %w", err)
 		}
@@ -433,6 +447,12 @@ func (s *Store) Accept(ctx context.Context, tenantID, submissionKey string, raw 
 		VALUES ($1, $2, $3, $4, $5)
 	`, tenantID, op.OperationID, submissionKey, digest, raw); err != nil {
 		return Operation{}, false, fmt.Errorf("persist immutable Guard accepted submission: %w", err)
+	}
+
+	if identity != nil {
+		if err := s.insertOriginalIdentityTx(ctx, tx, op, *identity); err != nil {
+			return Operation{}, false, err
+		}
 	}
 
 	// An accepted outbox notification cannot exist without the durable
