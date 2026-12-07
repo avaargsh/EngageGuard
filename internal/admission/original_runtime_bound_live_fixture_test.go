@@ -22,6 +22,12 @@ import (
 // Migrate. No historical identity backfill or production bootstrap is used.
 func isolatedBoundAdmissionPostgres(t *testing.T) (string, string, string, *sql.DB, *sql.DB, *sql.DB) {
 	t.Helper()
+	schema, writerRole, readerRole, admin, writer, reader, _ := isolatedBoundAdmissionPostgresWithConfig(t)
+	return schema, writerRole, readerRole, admin, writer, reader
+}
+
+func isolatedBoundAdmissionPostgresWithConfig(t *testing.T) (string, string, string, *sql.DB, *sql.DB, *sql.DB, *pgx.ConnConfig) {
+	t.Helper()
 	dsn := os.Getenv("GUARD_PG_DSN")
 	if dsn == "" {
 		t.Skip("GUARD_PG_DSN required for live bound admission")
@@ -96,6 +102,7 @@ func isolatedBoundAdmissionPostgres(t *testing.T) (string, string, string, *sql.
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	var writerConfig *pgx.ConnConfig
 	login := func(role string) *sql.DB {
 		t.Helper()
 		random := make([]byte, 24)
@@ -107,6 +114,9 @@ func isolatedBoundAdmissionPostgres(t *testing.T) (string, string, string, *sql.
 		exec("GRANT USAGE ON SCHEMA " + schema + " TO " + role)
 		roleConfig := adminConfig.Copy()
 		roleConfig.User, roleConfig.Password = role, password
+		if role == writerRole {
+			writerConfig = roleConfig.Copy()
+		}
 		pool := stdlib.OpenDB(*roleConfig)
 		t.Cleanup(func() { _ = pool.Close() })
 		var session, current, actualDB string
@@ -122,7 +132,7 @@ func isolatedBoundAdmissionPostgres(t *testing.T) (string, string, string, *sql.
 	}
 	exec("GRANT SELECT ON guard_schema_migrations TO " + writerRole)
 	exec("GRANT INSERT ON guard_outbox_events TO " + writerRole)
-	return schema, writerRole, readerRole, admin, writer, reader
+	return schema, writerRole, readerRole, admin, writer, reader, writerConfig
 }
 
 func TestIsolatedBoundAdmissionPostgresFixture(t *testing.T) {
