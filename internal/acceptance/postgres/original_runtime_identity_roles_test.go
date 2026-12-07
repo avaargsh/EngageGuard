@@ -66,6 +66,16 @@ func TestOriginalIdentityIndependentDatabaseRolesCandidate(t *testing.T) {
 		return conn
 	}
 	writer, reader := login(writerRole), login(readerRole)
+	thirdRole := fmt.Sprintf("guard_identity_other_%d", serial)
+	exec("CREATE ROLE " + thirdRole + " NOLOGIN")
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(context.Background(), "DROP OWNED BY "+thirdRole); err != nil {
+			t.Error(err)
+		}
+		if _, err := db.ExecContext(context.Background(), "DROP ROLE "+thirdRole); err != nil {
+			t.Error(err)
+		}
+	})
 	for _, table := range []string{"guard_action_operations", "guard_accepted_submission_snapshots", "guard_original_runtime_identities"} {
 		exec("GRANT SELECT, INSERT ON " + table + " TO " + writerRole)
 		exec("GRANT SELECT ON " + table + " TO " + readerRole)
@@ -120,6 +130,11 @@ func TestOriginalIdentityIndependentDatabaseRolesCandidate(t *testing.T) {
 	for _, tc := range []struct {
 		change, restore string
 	}{
+		{"GRANT USAGE ON SCHEMA " + store.trustedSchema + " TO PUBLIC", "REVOKE USAGE ON SCHEMA " + store.trustedSchema + " FROM PUBLIC"},
+		{"GRANT SELECT ON guard_original_runtime_identities TO PUBLIC", "REVOKE SELECT ON guard_original_runtime_identities FROM PUBLIC"},
+		{"GRANT SELECT (actor_id) ON guard_original_runtime_identities TO PUBLIC", "REVOKE SELECT (actor_id) ON guard_original_runtime_identities FROM PUBLIC"},
+		{"GRANT SELECT ON guard_original_runtime_identities TO " + thirdRole, "REVOKE SELECT ON guard_original_runtime_identities FROM " + thirdRole},
+		{"GRANT UPDATE (actor_id) ON guard_original_runtime_identities TO " + thirdRole, "REVOKE UPDATE (actor_id) ON guard_original_runtime_identities FROM " + thirdRole},
 		{"GRANT UPDATE (actor_id) ON guard_original_runtime_identities TO " + readerRole, "REVOKE UPDATE (actor_id) ON guard_original_runtime_identities FROM " + readerRole},
 		{"GRANT INSERT ON guard_permits TO " + writerRole, "REVOKE INSERT ON guard_permits FROM " + writerRole},
 		{"REVOKE SELECT ON guard_original_runtime_identities FROM " + readerRole, "GRANT SELECT ON guard_original_runtime_identities TO " + readerRole},
@@ -135,5 +150,5 @@ func TestOriginalIdentityIndependentDatabaseRolesCandidate(t *testing.T) {
 			t.Fatalf("restored role rejected: %v", err)
 		}
 	}
-	t.Log("GUARD_ORIGINAL_IDENTITY_ROLE_CANDIDATE_PASS independent_login=true writer=accepted reader=read_only temp=denied permit=denied drift=denied restored=true production=false")
+	t.Log("GUARD_ORIGINAL_IDENTITY_ROLE_CANDIDATE_PASS independent_login=true writer=accepted reader=read_only temp=denied permit=denied drift=denied public=denied third_role=denied restored=true production=false")
 }
