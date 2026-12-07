@@ -141,7 +141,7 @@ jobs:
         working-directory: guard
         run: go test -race -c -o "$RUNNER_TEMP/live-guard-client" ./internal/admission
       # Scope: four independent live authority reads on one Run, including
-      # fixture-controlled postflight drift. No admission write, Permit or effect.
+      # fixture-controlled postflight execution-reader ACL outage. No admission write, Permit or effect.
       - name: Execute live OAuth to same Run Temporal recovery and Decision acceptance
         working-directory: acp
         env:
@@ -150,6 +150,7 @@ jobs:
           ACP_LIVE_GUARD_STEP: '1'
           ACP_LIVE_GUARD_CLIENT: '1'
           ACP_LIVE_GUARD_COMPOSED: '1'
+          ACP_LIVE_GUARD_CAPABILITY: '1'
           ACP_RUNTIME_GUARD_AUTHORITY_BIN: ${{ runner.temp }}/runtime-guard-authority
           ACP_GUARD_TEST_BIN: ${{ runner.temp }}/live-guard-client
           ACP_LIVE_CONTINUATION: '1'
