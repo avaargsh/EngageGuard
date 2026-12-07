@@ -105,10 +105,24 @@ func TestOriginalIdentityIndependentDatabaseRolesCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	fence := originalIdentityWriterFence{writerRole: writerRole, readerRole: readerRole}
-	op, created, err := writerStore.acceptWithAttestedOriginalIdentity(ctx, fence, identity, "role-bound", sampleSubmission())
+	adapter, err := NewOriginalIdentityCandidateWriter(writer, store.trustedSchema, writerRole, readerRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, created, err := adapter.AcceptOriginalIdentity(ctx, identity, "role-bound", sampleSubmission())
 	if err != nil || !created {
 		t.Fatalf("restricted writer acceptance: %+v %v %v", op, created, err)
 	}
+	replay, created, err := adapter.AcceptOriginalIdentity(ctx, identity, "role-bound", sampleSubmission())
+	if err != nil || created || replay != op {
+		t.Fatalf("adapter exact replay: %+v %v %v", replay, created, err)
+	}
+	changedIdentity := identity
+	changedIdentity.ActorID = "changed-actor"
+	if got, created, err := adapter.AcceptOriginalIdentity(ctx, changedIdentity, "role-bound", sampleSubmission()); !errors.Is(err, ErrOriginalIdentityConflict) || created || got != (Operation{}) {
+		t.Fatalf("adapter identity conflict: %+v %v %v", got, created, err)
+	}
+	t.Log("GUARD_ORIGINAL_IDENTITY_ADAPTER_CANDIDATE_PASS writer=attested replay=exact changed_identity=denied production=false")
 	// The strict candidate must not silently use an administrator or a
 	// reader even when its configured schema and identity bytes are valid.
 	readerStore, err := NewWithTrustedSchema(reader, store.trustedSchema)

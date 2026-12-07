@@ -12,9 +12,10 @@ var ErrOriginalIdentityConflict = errors.New("Guard original Runtime identity mi
 var originalRootPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var originalSPIFFEPattern = regexp.MustCompile(`^spiffe://[a-z0-9][a-z0-9.-]*/ns/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/sa/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
-// Candidate storage representation only. These fields are not authentication
-// evidence on their own. The private writer is not wired to HTTP or Migrate.
-type originalAdmissionIdentity struct {
+// OriginalRuntimeIdentity is an internal candidate storage contract, not
+// authentication evidence on its own. Only a trusted in-process admission
+// adapter may supply it; it is not an HTTP payload.
+type OriginalRuntimeIdentity struct {
 	SchemaVersion   string
 	TenantID        string
 	SubjectID       string
@@ -25,7 +26,9 @@ type originalAdmissionIdentity struct {
 	TrustRootSHA256 string
 }
 
-func (i originalAdmissionIdentity) valid() bool {
+type originalAdmissionIdentity = OriginalRuntimeIdentity
+
+func (i OriginalRuntimeIdentity) valid() bool {
 	return i.SchemaVersion == "guard.original-runtime-identity.v1" &&
 		tenantIDPattern.MatchString(i.TenantID) && tenantIDPattern.MatchString(i.SubjectID) &&
 		tenantIDPattern.MatchString(i.ActorID) && tenantIDPattern.MatchString(i.WorkloadID) &&
