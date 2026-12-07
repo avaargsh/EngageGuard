@@ -202,6 +202,47 @@ func TestOriginalIdentityIndependentDatabaseRolesCandidate(t *testing.T) {
 	exec("ALTER TABLE guard_original_runtime_identities ENABLE ALWAYS TRIGGER guard_original_identity_immutable_row")
 	assertOriginal()
 	t.Log("GUARD_ORIGINAL_IDENTITY_READER_CANDIDATE_PASS exact_bytes=true identity=true wrong_pool=denied cross_tenant=denied legacy=denied malformed=denied drift=denied restored=true production=false")
+	t.Run("mid_transaction_dcl", func(t *testing.T) {
+		runOriginalIdentityDCLBarrier(t, db, writerRole, "guard_outbox_events",
+			"INSERT INTO guard_outbox_events",
+			"GRANT SELECT ON guard_permits TO "+writerRole,
+			"REVOKE SELECT ON guard_permits FROM "+writerRole,
+			func(barrierCtx context.Context) error {
+				got, created, err := writerStore.acceptWithAttestedOriginalIdentity(barrierCtx, fence, identity, "midtx-dcl", sampleSubmission())
+				if created || got != (Operation{}) {
+					return fmt.Errorf("writer leaked receipt during role drift: %+v %v", got, created)
+				}
+				return err
+			})
+		runOriginalIdentityDCLBarrier(t, db, readerRole, "guard_action_operations",
+			"JOIN guard_original_runtime_identities i",
+			"GRANT SELECT ON guard_permits TO "+readerRole,
+			"REVOKE SELECT ON guard_permits FROM "+readerRole,
+			func(barrierCtx context.Context) error {
+				got, err := readerStore.readAttestedOriginalIdentity(barrierCtx, fence, op.TenantID, op.OperationID)
+				if got.Submission.Operation != (Operation{}) || len(got.Submission.Raw) != 0 || got.Identity != (originalAdmissionIdentity{}) {
+					return fmt.Errorf("reader leaked evidence during role drift: %+v", got)
+				}
+				return err
+			})
+		var actualOperations, actualSnapshots, actualIdentities, actualEvents int
+		if err := db.QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM guard_action_operations),
+			(SELECT count(*) FROM guard_accepted_submission_snapshots),
+			(SELECT count(*) FROM guard_original_runtime_identities),
+			(SELECT count(*) FROM guard_outbox_events)`).Scan(&actualOperations, &actualSnapshots, &actualIdentities, &actualEvents); err != nil {
+			t.Fatal(err)
+		}
+		if actualOperations != operations || actualSnapshots != snapshots || actualIdentities != identities || actualEvents != events {
+			t.Fatalf("mid-transaction drift changed ledger counts: %d %d %d %d", actualOperations, actualSnapshots, actualIdentities, actualEvents)
+		}
+		got, created, err := writerStore.acceptWithAttestedOriginalIdentity(ctx, fence, identity, "role-bound", sampleSubmission())
+		if err != nil || created || got != op {
+			t.Fatalf("writer did not recover after role restore: %+v %v %v", got, created, err)
+		}
+		assertOriginal()
+		t.Log("GUARD_ORIGINAL_IDENTITY_MIDTX_DCL_CANDIDATE_PASS real_lock=true writer_postflight=denied reader_postflight=denied rollback=true evidence=empty restored=true production=false")
+	})
 	var actor string
 	if err := reader.QueryRowContext(ctx, "SELECT actor_id FROM guard_original_runtime_identities WHERE tenant_id=$1 AND operation_id=$2", op.TenantID, op.OperationID).Scan(&actor); err != nil || actor != identity.ActorID {
 		t.Fatalf("restricted reader: %q %v", actor, err)
