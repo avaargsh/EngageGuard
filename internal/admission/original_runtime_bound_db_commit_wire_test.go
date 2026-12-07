@@ -25,6 +25,7 @@ import (
 type commitWireFault struct {
 	net.Conn
 	before  bool
+	armed   atomic.Bool
 	sent    atomic.Bool
 	dropped atomic.Bool
 	pending []byte
@@ -38,6 +39,9 @@ func (c *commitWireFault) Write(p []byte) (int, error) {
 			_ = c.Conn.Close()
 			return 0, io.ErrUnexpectedEOF
 		}
+		// Arm before Write: pgx may receive backend data concurrently.
+		// A successful full send is separately required by the assertion.
+		c.armed.Store(true)
 		n, err := c.Conn.Write(p)
 		if n == len(p) && err == nil {
 			c.sent.Store(true)
@@ -64,7 +68,7 @@ func (c *commitWireFault) Read(p []byte) (int, error) {
 		if _, err := io.ReadFull(c.Conn, body); err != nil {
 			return 0, err
 		}
-		if !c.before && c.sent.Load() && header[0] == 'C' && string(body) == "COMMIT\x00" {
+		if !c.before && c.armed.Load() && header[0] == 'C' && string(body) == "COMMIT\x00" {
 			c.dropped.Store(true)
 			_ = c.Conn.Close()
 			return 0, io.ErrUnexpectedEOF
@@ -107,8 +111,12 @@ func TestOriginalIdentityDatabaseCommitWireLossCandidate(t *testing.T) {
 			cfg := config.Copy()
 			cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 			dial := cfg.DialFunc
-			connected := make(chan *commitWireFault, 4)
+			connected := make(chan *commitWireFault, 1)
+			var dialCount atomic.Int32
 			cfg.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if dialCount.Add(1) != 1 {
+					return nil, errors.New("unexpected fault connection retry")
+				}
 				conn, err := dial(ctx, network, address)
 				if err != nil {
 					return nil, err
@@ -141,7 +149,7 @@ func TestOriginalIdentityDatabaseCommitWireLossCandidate(t *testing.T) {
 			}
 			op, created, err := adapter.AcceptOriginalIdentity(ctx, identity, name, raw)
 			if err == nil || !strings.Contains(err.Error(), "commit Guard acceptance") ||
-				created || op != (postgres.Operation{}) || !fault.dropped.Load() || fault.sent.Load() == before {
+				created || op != (postgres.Operation{}) || !fault.dropped.Load() || fault.sent.Load() == before || dialCount.Load() != 1 {
 				t.Fatalf("fault did not reach exact COMMIT boundary: %+v created=%v err=%v sent=%v dropped=%v",
 					op, created, err, fault.sent.Load(), fault.dropped.Load())
 			}
