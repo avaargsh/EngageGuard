@@ -200,7 +200,7 @@ func (v *ComposedRunVerifier) verifySubmission(
 	var capability acpCapabilityObservation
 	if client, ok := v.capability.(*ACPCapabilityClient); ok {
 		if review {
-			capability, err = client.observeReviewCapabilityAccess(ctx, principal, snapshot, submission)
+			capability, err = client.observeBoundReviewCapabilityAccess(ctx, principal, snapshot, submission)
 		} else {
 			capability, err = client.observeCapabilityAccess(ctx, principal, snapshot, submission)
 		}

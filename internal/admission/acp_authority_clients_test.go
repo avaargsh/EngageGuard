@@ -36,6 +36,8 @@ type capabilityReceiptFixture struct {
 	ResourceRef       string `json:"resource_ref"`
 	Status            string `json:"status"`
 	SubjectID         string `json:"subject_id,omitempty"`
+	ToolBindingDigest string `json:"tool_binding_digest,omitempty"`
+	Audience          string `json:"audience,omitempty"`
 }
 
 type protectedWorkspaceReceiptFixture struct {
@@ -587,6 +589,7 @@ func TestACPReviewCapabilityClientRequiresOriginalSubjectWithoutLegacyFallback(t
 		{"oversized subject", strings.Replace(string(body), "original-admission-subject", strings.Repeat("s", 256), 1)},
 		{"duplicate subject", strings.Replace(string(body), subjectField, subjectField+subjectField, 1)},
 		{"unknown actor", strings.Replace(string(body), subjectField, subjectField+`,"actor_id":"forged"`, 1)},
+		{"v2 binding fields", strings.Replace(string(body), subjectField, subjectField+`,"tool_binding_digest":"`+strings.Repeat("a", 64)+`","audience":"forged"`, 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wire.Store(tc.body)
@@ -604,6 +607,99 @@ func TestACPReviewCapabilityClientRequiresOriginalSubjectWithoutLegacyFallback(t
 		got, err := client.observeReviewCapabilityAccess(context.Background(), principal, run, submission)
 		if err == nil || got != (acpCapabilityObservation{}) || calls.Load() != before+1 {
 			t.Fatalf("unavailable v2 must not fallback: status=%d %+v %v", code, got, err)
+		}
+	}
+}
+
+func TestACPBoundReviewCapabilityClientRequiresCompleteBindingWithoutDowngrade(t *testing.T) {
+	serverCert, roots := safetyServerCert(t, testACPPeer)
+	clientCA, signer, clientRoots := newTestTransportCA(t)
+	clientCert := newTestTLSLeaf(t, clientCA, signer, true, testGuardPeer)
+	principal, run, submission := acpTestPrincipal(), acpTestRun(), acpTestSubmission(t)
+	receipt := capabilityReceiptFixture{
+		SchemaVersion: acpBoundReviewCapabilitySchema, RunID: run.RunID,
+		AgentID: run.AgentID, AgentReleaseID: run.AgentReleaseID, SessionID: run.SessionID,
+		CapabilityID: submission.Capability.ID, CapabilityVersion: submission.Capability.Version,
+		ContractSHA256: strings.Repeat("c", 64), PolicyRevision: "policy-1",
+		ResourceRef: submission.ResourceRef, Status: "VERIFIED", SubjectID: "original-admission-subject",
+		ToolBindingDigest: strings.Repeat("a", 64), Audience: "fixture-sre-executor",
+	}
+	body, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire atomic.Value
+	wire.Store(string(body))
+	var status atomic.Int32
+	status.Store(http.StatusOK)
+	var calls atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodPost || r.URL.Path != acpBoundReviewCapabilityPath ||
+			r.Header.Get("Authorization") != "" || r.Header.Get("X-Tenant-ID") != "" {
+			t.Error("review used an unexpected route or supplied authority")
+		}
+		var q map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil || len(q) != 8 ||
+			q["schema_version"] != acpBoundReviewCapabilitySchema || q["run_id"] != run.RunID ||
+			q["agent_id"] != run.AgentID || q["agent_release_id"] != run.AgentReleaseID ||
+			q["session_id"] != run.SessionID || q["capability_id"] != submission.Capability.ID ||
+			q["capability_version"] != submission.Capability.Version || q["resource_ref"] != submission.ResourceRef {
+			t.Error("review request must contain only the eight scope selectors")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(int(status.Load()))
+		_, _ = w.Write([]byte(wire.Load().(string)))
+	}))
+	server.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs: clientRoots, Certificates: []tls.Certificate{serverCert},
+	}
+	server.StartTLS()
+	defer server.Close()
+	client, err := NewACPCapabilityClient(server.URL, testACPPeer, principal.TenantID, roots, clientCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	observed, err := client.observeBoundReviewCapabilityAccess(context.Background(), principal, run, submission)
+	if err != nil || observed.SubjectID != receipt.SubjectID || observed.SubjectID == principal.SubjectID ||
+		observed.ContractSHA256 != receipt.ContractSHA256 || observed.PolicyRevision != receipt.PolicyRevision ||
+		observed.ToolBindingDigest != receipt.ToolBindingDigest || observed.Audience != receipt.Audience {
+		t.Fatalf("complete release binding not preserved independently: %+v %v", observed, err)
+	}
+	bindingField := `,"tool_binding_digest":"` + strings.Repeat("a", 64) + `"`
+	audienceField := `,"audience":"fixture-sre-executor"`
+	for _, tc := range []struct{ name, body string }{
+		{"v1 schema", strings.Replace(string(body), acpBoundReviewCapabilitySchema, acpCapabilitySchema, 1)},
+		{"v2 schema", strings.Replace(string(body), acpBoundReviewCapabilitySchema, acpReviewCapabilitySchema, 1)},
+		{"missing binding", strings.Replace(string(body), bindingField, "", 1)},
+		{"invalid binding", strings.Replace(string(body), strings.Repeat("a", 64), "invalid", 1)},
+		{"missing audience", strings.Replace(string(body), audienceField, "", 1)},
+		{"empty audience", strings.Replace(string(body), "fixture-sre-executor", "", 1)},
+		{"non-ASCII audience", strings.Replace(string(body), "fixture-sre-executor", "executor-é", 1)},
+		{"duplicate binding", strings.Replace(string(body), bindingField, bindingField+bindingField, 1)},
+		{"duplicate audience", strings.Replace(string(body), audienceField, audienceField+audienceField, 1)},
+		{"unknown permit", strings.Replace(string(body), audienceField, audienceField+`,"permit":"forged"`, 1)},
+		{"legacy subject omitted", strings.Replace(string(body), `,"subject_id":"original-admission-subject"`, "", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire.Store(tc.body)
+			before := calls.Load()
+			got, err := client.observeBoundReviewCapabilityAccess(context.Background(), principal, run, submission)
+			if err == nil || got != (acpCapabilityObservation{}) || calls.Load() != before+1 {
+				t.Fatalf("invalid review receipt accepted or retried: %+v %v", got, err)
+			}
+		})
+	}
+	wire.Store(string(body))
+	for _, code := range []int{http.StatusNotFound, http.StatusForbidden, http.StatusServiceUnavailable} {
+		status.Store(int32(code))
+		before := calls.Load()
+		got, err := client.observeBoundReviewCapabilityAccess(context.Background(), principal, run, submission)
+		if err == nil || got != (acpCapabilityObservation{}) || calls.Load() != before+1 {
+			t.Fatalf("unavailable v3 must not fallback: status=%d %+v %v", code, got, err)
 		}
 	}
 }

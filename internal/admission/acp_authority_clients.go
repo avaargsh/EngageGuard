@@ -22,6 +22,8 @@ const (
 	acpCapabilityPath                      = "/internal/v1/guard-capabilities:verify"
 	acpReviewCapabilitySchema              = "acp.guard-capability.v2"
 	acpReviewCapabilityPath                = "/internal/v2/guard-capabilities:verify"
+	acpBoundReviewCapabilitySchema         = "acp.guard-capability.v3"
+	acpBoundReviewCapabilityPath           = "/internal/v3/guard-capabilities:verify"
 	acpProtectedWorkspaceSchema            = "acp.guard-protected-workspace.v1"
 	acpProtectedWorkspacePath              = "/internal/v1/guard-protected-workspaces:verify"
 	acpReadOnlyCapabilityID                = "sre.metrics.read"
@@ -231,6 +233,8 @@ type acpCapabilityReceipt struct {
 	ResourceRef       string `json:"resource_ref"`
 	Status            string `json:"status"`
 	SubjectID         string `json:"subject_id,omitempty"`
+	ToolBindingDigest string `json:"tool_binding_digest,omitempty"`
+	Audience          string `json:"audience,omitempty"`
 }
 
 // validACPAuthorityIdentifier applies the same printable-ASCII boundary to
@@ -273,9 +277,11 @@ func (c *ACPCapabilityClient) CloseIdleConnections() {
 // acpCapabilityObservation is the validated, point-in-time projection of the
 // exact ACP receipt. It is not a grant or permission to execute.
 type acpCapabilityObservation struct {
-	ContractSHA256 string
-	PolicyRevision string
-	SubjectID      string
+	ContractSHA256    string
+	PolicyRevision    string
+	SubjectID         string
+	ToolBindingDigest string
+	Audience          string
 }
 
 func (c *ACPCapabilityClient) VerifyCapabilityAccess(
@@ -288,7 +294,7 @@ func (c *ACPCapabilityClient) VerifyCapabilityAccess(
 func (c *ACPCapabilityClient) observeCapabilityAccess(
 	ctx context.Context, principal Principal, run RunSafetySnapshot, submission action.ActionSubmission,
 ) (acpCapabilityObservation, error) {
-	return c.observeCapability(ctx, principal, run, submission, false)
+	return c.observeCapability(ctx, principal, run, submission, acpCapabilitySchema, acpCapabilityPath)
 }
 
 // Review needs the original ACP admission subject. The v1 receipt cannot
@@ -296,11 +302,19 @@ func (c *ACPCapabilityClient) observeCapabilityAccess(
 func (c *ACPCapabilityClient) observeReviewCapabilityAccess(
 	ctx context.Context, principal Principal, run RunSafetySnapshot, submission action.ActionSubmission,
 ) (acpCapabilityObservation, error) {
-	return c.observeCapability(ctx, principal, run, submission, true)
+	return c.observeCapability(ctx, principal, run, submission, acpReviewCapabilitySchema, acpReviewCapabilityPath)
+}
+
+// A complete review binding needs the v3 release projection. No downgrade
+// to v2 subject-only or v1 capability-only evidence is permitted.
+func (c *ACPCapabilityClient) observeBoundReviewCapabilityAccess(
+	ctx context.Context, principal Principal, run RunSafetySnapshot, submission action.ActionSubmission,
+) (acpCapabilityObservation, error) {
+	return c.observeCapability(ctx, principal, run, submission, acpBoundReviewCapabilitySchema, acpBoundReviewCapabilityPath)
 }
 
 func (c *ACPCapabilityClient) observeCapability(
-	ctx context.Context, principal Principal, run RunSafetySnapshot, submission action.ActionSubmission, review bool,
+	ctx context.Context, principal Principal, run RunSafetySnapshot, submission action.ActionSubmission, schema, path string,
 ) (acpCapabilityObservation, error) {
 	var zero acpCapabilityObservation
 	if c == nil || c.base == nil || c.base.http == nil || ctx == nil {
@@ -328,10 +342,6 @@ func (c *ACPCapabilityClient) observeCapability(
 		return zero, ErrForbidden
 	}
 
-	schema, path := acpCapabilitySchema, acpCapabilityPath
-	if review {
-		schema, path = acpReviewCapabilitySchema, acpReviewCapabilityPath
-	}
 	payload := acpCapabilityRequest{
 		SchemaVersion: schema,
 		RunID:         run.RunID, AgentID: run.AgentID,
@@ -367,10 +377,20 @@ func (c *ACPCapabilityClient) observeCapability(
 		!validACPAuthorityIdentifier(receipt.PolicyRevision) || ctx.Err() != nil {
 		return zero, ErrAuthorityUnavailable
 	}
-	if (review && !validACPAuthorityIdentifier(receipt.SubjectID)) || (!review && receipt.SubjectID != "") {
+	if (schema != acpCapabilitySchema && !validACPAuthorityIdentifier(receipt.SubjectID)) || (schema == acpCapabilitySchema && receipt.SubjectID != "") {
 		return zero, ErrAuthorityUnavailable
 	}
-	return acpCapabilityObservation{ContractSHA256: receipt.ContractSHA256, PolicyRevision: receipt.PolicyRevision, SubjectID: receipt.SubjectID}, nil
+	if schema == acpBoundReviewCapabilitySchema {
+		if !canonicalSHA256(receipt.ToolBindingDigest) || !validACPAuthorityIdentifier(receipt.Audience) {
+			return zero, ErrAuthorityUnavailable
+		}
+	} else if receipt.ToolBindingDigest != "" || receipt.Audience != "" {
+		return zero, ErrAuthorityUnavailable
+	}
+	return acpCapabilityObservation{
+		ContractSHA256: receipt.ContractSHA256, PolicyRevision: receipt.PolicyRevision, SubjectID: receipt.SubjectID,
+		ToolBindingDigest: receipt.ToolBindingDigest, Audience: receipt.Audience,
+	}, nil
 }
 
 var _ CapabilityAuthority = (*ACPCapabilityClient)(nil)

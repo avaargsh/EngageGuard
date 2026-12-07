@@ -10,15 +10,6 @@ import (
 	"github.com/avaargsh/EngageGuard/internal/action"
 )
 
-// These residual fields must be resolved by their owning current authorities.
-// No production implementation or default for these fields exists here.
-type currentReviewBindings struct {
-	ToolBindingDigest string
-	Audience          string
-}
-
-type resolveCurrentReviewBindings func(context.Context, Principal, verifiedRunAuthority, postgres.Operation, action.ActionSubmission) (currentReviewBindings, error)
-
 // originalIdentityReviewActionSource is an opt-in candidate, not a listener
 // or a reviewer permission authority. It has no approval/Permit dependency.
 // Its binding comparison uses the currently configured immutable SPIFFE map,
@@ -27,23 +18,22 @@ type originalIdentityReviewActionSource struct {
 	reader   *postgres.OriginalIdentityCandidateReader
 	bindings *SPIFFEMTLSResolver
 	verifier *ComposedRunVerifier
-	resolve  resolveCurrentReviewBindings
 }
 
 var _ AcceptedReviewSource = (*originalIdentityReviewActionSource)(nil)
 var _ ReviewActionSource = (*originalIdentityReviewActionSource)(nil)
 
-func newOriginalIdentityReviewActionSource(reader *postgres.OriginalIdentityCandidateReader, bindings *SPIFFEMTLSResolver, verifier *ComposedRunVerifier, resolve resolveCurrentReviewBindings) (*originalIdentityReviewActionSource, error) {
-	if reader == nil || bindings == nil || len(bindings.trustedRootPins) == 0 || verifier == nil || resolve == nil {
+func newOriginalIdentityReviewActionSource(reader *postgres.OriginalIdentityCandidateReader, bindings *SPIFFEMTLSResolver, verifier *ComposedRunVerifier) (*originalIdentityReviewActionSource, error) {
+	if reader == nil || bindings == nil || len(bindings.trustedRootPins) == 0 || verifier == nil {
 		return nil, ErrAuthorityUnavailable
 	}
 	// The error-only CapabilityAuthority contract cannot establish a
-	// contract digest, policy revision or admission subject for review. Require the pinned ACP
+	// contract digest, admission subject, or complete release binding for review. Require the pinned ACP
 	// client, without changing the legacy admission verifier contract.
 	if client, ok := verifier.capability.(*ACPCapabilityClient); !ok || client == nil {
 		return nil, ErrAuthorityUnavailable
 	}
-	return &originalIdentityReviewActionSource{reader: reader, bindings: bindings, verifier: verifier, resolve: resolve}, nil
+	return &originalIdentityReviewActionSource{reader: reader, bindings: bindings, verifier: verifier}, nil
 }
 
 // This is historical recovery only. A missing original identity is not
@@ -89,7 +79,7 @@ func (s *originalIdentityReviewActionSource) readBound(ctx context.Context, expe
 
 func (s *originalIdentityReviewActionSource) ResolveReviewAction(ctx context.Context, accepted postgres.AcceptedSubmission) (action.ActionRequest, error) {
 	var zero action.ActionRequest
-	if s == nil || s.reader == nil || s.bindings == nil || s.verifier == nil || s.resolve == nil || ctx == nil || ctx.Err() != nil {
+	if s == nil || s.reader == nil || s.bindings == nil || s.verifier == nil || ctx == nil || ctx.Err() != nil {
 		return zero, ErrAuthorityUnavailable
 	}
 	// Own the exact source bytes across all independent observations.
@@ -107,21 +97,12 @@ func (s *originalIdentityReviewActionSource) ResolveReviewAction(ctx context.Con
 		return zero, err
 	}
 	if !canonicalSHA256(first.Capability.ContractSHA256) || !validACPAuthorityIdentifier(first.Capability.PolicyRevision) ||
-		!validACPAuthorityIdentifier(first.Capability.SubjectID) {
+		!validACPAuthorityIdentifier(first.Capability.SubjectID) || !canonicalSHA256(first.Capability.ToolBindingDigest) ||
+		!validACPAuthorityIdentifier(first.Capability.Audience) {
 		return zero, ErrAuthorityUnavailable
 	}
-	// The ACP receipt supplies the original admission subject; the Runtime
-	// transport actor/workload remain distinct. Residual bindings do not
-	// get to supply or override any of these identities.
-	input := submission
-	input.Arguments = append([]byte(nil), submission.Arguments...)
-	bindings, err := s.resolve(ctx, principal, first, accepted.Operation, input)
-	if err != nil {
-		return zero, verifyAuthorityFailure("current review bindings", err)
-	}
-	if ctx.Err() != nil {
-		return zero, ErrAuthorityUnavailable
-	}
+	// ACP supplies the original subject and complete current release binding.
+	// The original Runtime transport actor and workload remain independent.
 	resolved := action.ActionRequest{
 		SchemaVersion:     "action-request.v1",
 		TenantID:          principal.TenantID,
@@ -138,9 +119,9 @@ func (s *originalIdentityReviewActionSource) ResolveReviewAction(ctx context.Con
 		Capability:        action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: first.Capability.ContractSHA256},
 		ResourceRef:       submission.ResourceRef,
 		Arguments:         submission.Arguments,
-		ToolBindingDigest: bindings.ToolBindingDigest,
+		ToolBindingDigest: first.Capability.ToolBindingDigest,
 		PolicyVersion:     first.Capability.PolicyRevision,
-		Audience:          bindings.Audience,
+		Audience:          first.Capability.Audience,
 	}
 	if _, err := action.ActionHash(resolved); err != nil {
 		return zero, ErrForbidden
@@ -149,7 +130,7 @@ func (s *originalIdentityReviewActionSource) ResolveReviewAction(ctx context.Con
 	if err != nil {
 		return zero, err
 	}
-	// Includes both independently validated ACP contract/policy/subject observations.
+	// Includes both independently validated full ACP release observations.
 	if first != last {
 		return zero, ErrForbidden
 	}

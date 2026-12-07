@@ -103,9 +103,9 @@ jobs:
           test ! -e "acp/$driver"
           cp "guard/testdata/interop/acp_guard_execution_live_test.go" "acp/$driver"
           cmp "guard/testdata/interop/acp_guard_execution_live_test.go" "acp/$driver"
-          test "$(git -C acp diff --name-only | sort)" = "$(printf '%s\n' internal/runtimeinspect/cross_service_process_test.go internal/runtimeinspect/live_runtime_decision_test.go internal/authorityhttp/guard_capability.go cmd/acp-authority-api/main.go | sort)"
+          test "$(git -C acp diff --name-only | sort)" = "$(printf '%s\n' internal/runtimeinspect/cross_service_process_test.go internal/runtimeinspect/live_runtime_decision_test.go internal/runtimeinspect/live_execution_authority_test.go internal/authorityhttp/guard_capability.go internal/authorityhttp/publication.go internal/authorityhttp/publication_test.go cmd/acp-authority-api/main.go | sort)"
           test "$(git -C runtime-api diff --name-only)" = 'internal/store/postgres/decision_checkpoint_temporal_e2e_test.go'
-          test "$(git -C decision diff --name-only)" = 'internal/evidenceauthority/external_live_decision_test.go'
+          test "$(git -C decision diff --name-only | sort)" = "$(printf '%s\n' internal/evidenceauthority/external_live_decision_test.go internal/decision/acp_publication.go internal/decision/acp_publication_external_test.go | sort)"
           for repo in acp runtime-api decision; do git -C "$repo" diff --check; done
       - name: Create separate authoritative databases
         env:
@@ -117,6 +117,12 @@ jobs:
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE runtime_golden'
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE decision_golden'
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE guard_ci'
+      - name: Validate ACP candidate Release tool binding
+        working-directory: acp
+        run: go test -race -count=1 -v ./internal/authorityhttp -run '^TestCandidateReleaseToolBinding$'
+      - name: Validate independent Decision candidate Release tool binding
+        working-directory: decision
+        run: go test -race -count=1 -v ./internal/decision -run '^TestCandidateACPToolBinding$'
       - name: Compile actual ACP authority API
         working-directory: acp
         run: go build -trimpath -o "$RUNNER_TEMP/acp-authority-api" ./cmd/acp-authority-api
@@ -194,11 +200,11 @@ jobs:
           review = re.findall(r'GUARD_ORIGINAL_REVIEW_SOURCE_CANDIDATE_PASS phase=(verified|revoked) run=([0-9a-f-]{36}) operation=([0-9a-f-]{36}) ', raw)
           assert len(review) == 2 and {phase for phase, _, _ in review} == {"verified", "revoked"}, review
           assert {run for _, run, _ in review} == runs and {op for _, _, op in review} == operations, review
-          assert "identity=attested authority=live acp_contract_policy_subject=live distinct_transport=true candidate_route=fixture_only remaining_bindings=fixture evidence=verified mismatches=denied wrong_policy=denied production=false" in raw
-          assert "resolution=denied historical_read=preserved remaining_bindings=not_called production=false" in raw
-          drift = re.findall(r'GUARD_REVIEW_ACP_DRIFT_CANDIDATE_PASS field=(contract|policy|subject) fixture=mtls reads=2 denied=true restored=true production=false', raw)
-          assert len(drift) == 3 and set(drift) == {"contract", "policy", "subject"}, drift
-          print("GUARD_ORIGINAL_REVIEW_SOURCE_SAME_OPERATION_GATE_PASS run=" + next(iter(runs)) + " operation=" + next(iter(operations)) + " acp_contract_policy_subject=live distinct_transport=true candidate_route=fixture_only drift=fixture remaining_bindings=fixture production=false")
+          assert "identity=attested authority=live acp_full_release_binding=live distinct_transport=true candidate_route=fixture_only residual_callback=absent executor=not_verified evidence=verified mismatches=denied wrong_policy=denied production=false" in raw
+          assert "resolution=denied historical_read=preserved residual_callback=absent production=false" in raw
+          drift = re.findall(r'GUARD_REVIEW_ACP_DRIFT_CANDIDATE_PASS field=(contract|policy|subject|tool_binding|audience) fixture=mtls reads=2 denied=true restored=true production=false', raw)
+          assert len(drift) == 5 and set(drift) == {"contract", "policy", "subject", "tool_binding", "audience"}, drift
+          print("GUARD_ORIGINAL_REVIEW_SOURCE_SAME_OPERATION_GATE_PASS run=" + next(iter(runs)) + " operation=" + next(iter(operations)) + " acp_full_release_binding=live distinct_transport=true candidate_route=fixture_only drift=fixture residual_callback=absent executor=not_verified production=false")
           PY
 
   reviewer-authority:
