@@ -7,12 +7,56 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/action"
 )
+
+// The barrier is strictly test-side: only after the real ACP capability
+// read succeeds can the isolated controller change the Runtime breaker.
+type liveComposedCapabilityBarrier struct {
+	client  *ACPCapabilityClient
+	dir     string
+	runID   string
+	reached bool
+}
+
+func waitLiveComposedMarker(ctx context.Context, dir, name, runID string) error {
+	for {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err == nil {
+			if string(raw) != runID {
+				return ErrAuthorityUnavailable
+			}
+			return nil
+		}
+		if !os.IsNotExist(err) {
+			return ErrAuthorityUnavailable
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func (b *liveComposedCapabilityBarrier) VerifyCapabilityAccess(ctx context.Context, principal Principal, snapshot RunSafetySnapshot, submission action.ActionSubmission) error {
+	if err := b.client.VerifyCapabilityAccess(ctx, principal, snapshot, submission); err != nil {
+		return err
+	}
+	if b.reached || snapshot.RunID != b.runID || submission.RunID != b.runID {
+		return ErrAuthorityUnavailable
+	}
+	b.reached = true
+	if err := os.WriteFile(filepath.Join(b.dir, "postflight-capability-verified"), []byte(b.runID), 0600); err != nil {
+		return err
+	}
+	return waitLiveComposedMarker(ctx, b.dir, "postflight-breaker-changed", b.runID)
+}
 
 // The external test driver requires four independently authenticated live
 // read endpoints. In particular, Runtime Attempt/Turn cannot be replaced
@@ -70,7 +114,21 @@ func TestExternalLiveComposedRunVerifier(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer capabilityClient.CloseIdleConnections()
-	verifier, err := NewComposedRunVerifier(runClient, decisionClient, capabilityClient, executionClient)
+	expect := required("EXPECT")
+	if expect != "verified" && expect != "revoked" && expect != "postflight" {
+		t.Fatal("unsupported four-authority phase")
+	}
+	var capability CapabilityAuthority = capabilityClient
+	var barrier *liveComposedCapabilityBarrier
+	if expect == "postflight" {
+		dir := required("SYNC_DIR")
+		if !filepath.IsAbs(dir) {
+			t.Fatal("postflight requires an absolute disposable sync directory")
+		}
+		barrier = &liveComposedCapabilityBarrier{client: capabilityClient, dir: dir, runID: runID}
+		capability = barrier
+	}
+	verifier, err := NewComposedRunVerifier(runClient, decisionClient, capability, executionClient)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,11 +151,7 @@ func TestExternalLiveComposedRunVerifier(t *testing.T) {
 	if !validIdentity(principal.SubjectID) || !validIdentity(principal.ActorID) || !validIdentity(principal.WorkloadID) {
 		t.Fatal("invalid principal fixture")
 	}
-	expect := required("EXPECT")
-	if expect != "verified" && expect != "revoked" {
-		t.Fatal("unsupported phase: verified/revoked only; postflight barrier requires a separate live driver")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20 * time.Second)
 	defer cancel()
 	got := verifier.VerifySubmission(ctx, principal, submission)
 	switch expect {
@@ -122,6 +176,24 @@ func TestExternalLiveComposedRunVerifier(t *testing.T) {
 			t.Fatalf("original Step did not recover after negative probes: %v", err)
 		}
 		t.Logf("GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase=verified run=%s runtime_run=live decision=live runtime_execution=live acp=live principal=fixture admission_write=false production=false", runID)
+	case "postflight":
+		if !barrier.reached || !errors.Is(got, ErrForbidden) {
+			t.Fatalf("postflight did not deny after real capability verification: reached=%v err=%v", barrier.reached, got)
+		}
+		if err := os.WriteFile(filepath.Join(barrier.dir, "postflight-denied"), []byte(runID), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := waitLiveComposedMarker(ctx, barrier.dir, "postflight-restored", runID); err != nil {
+			t.Fatal(err)
+		}
+		restored, err := NewComposedRunVerifier(runClient, decisionClient, capabilityClient, executionClient)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := restored.VerifySubmission(ctx, principal, submission); err != nil {
+			t.Fatalf("real authority failed to recover after fixture restore: %v", err)
+		}
+		t.Logf("GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase=postflight run=%s capability=live drift=denied restored=true admission_write=false production=false", runID)
 	case "revoked":
 		if !errors.Is(got, ErrForbidden) {
 			t.Fatalf("revoked same-Run did not return explicit denial: %v", got)
