@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"os"
@@ -29,12 +30,16 @@ func (s *lifecycleRiskSource) ReadCurrentRisk(_ context.Context, _ issuer.Review
 // The independent live authorities remain fixtures. The second read hook
 // commits a real approval revocation between the two gate observations.
 type approvalGateTestAuthority struct {
-	calls    int
-	onSecond func() error
+	calls      int
+	onSecond   func() error
+	credential executorpep.ExecutorCredential
 }
 
-func (a *approvalGateTestAuthority) VerifyResolvedCurrent(_ context.Context, _, _, _ string, _ action.ActionRequest) error {
+func (a *approvalGateTestAuthority) VerifyResolvedCurrent(_ context.Context, peer executorpep.ExecutorCredential, _, _ string, _ action.ActionRequest) error {
 	a.calls++
+	if peer != a.credential {
+		return executorpep.ErrLiveDenied
+	}
 	if a.calls == 2 && a.onSecond != nil {
 		return a.onSecond()
 	}
@@ -179,10 +184,17 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 			}
 			assertCounts(1, 1, 1, 2)
 			root, identity := signedExecutorTestIdentity(t)
-			live := &approvalGateTestAuthority{}
-			gate, err := executorpep.NewResolvedGate(executorpep.Binding{
-				ExecutorSPIFFEID: "spiffe://platform.example/ns/sandbox/sa/executor",
-				TenantID:         resolved.TenantID, Audience: resolved.Audience, ClientRoot: root,
+			live := &approvalGateTestAuthority{credential: executorpep.ExecutorCredential{
+				SPIFFEID:        "spiffe://platform.example/ns/sandbox/sa/executor",
+				LeafSHA256:      sha256.Sum256(identity.Certificate[0]),
+				TrustRootSHA256: sha256.Sum256(root.Raw),
+			}}
+			gate, err := executorpep.NewResolvedGate(executorpep.ResolvedBinding{
+				Binding: executorpep.Binding{
+					ExecutorSPIFFEID: "spiffe://platform.example/ns/sandbox/sa/executor",
+					TenantID:         resolved.TenantID, Audience: resolved.Audience, ClientRoot: root,
+				},
+				ToolBindingDigest: resolved.ToolBindingDigest,
 			}, strict, live)
 			if err != nil {
 				t.Fatal(err)

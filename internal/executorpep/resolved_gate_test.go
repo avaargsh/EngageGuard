@@ -2,6 +2,7 @@ package executorpep
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"reflect"
 	"strings"
@@ -11,14 +12,16 @@ import (
 )
 
 type resolvedSources struct {
-	order  []string
-	cancel context.CancelFunc
-	deny   bool
+	order    []string
+	cancel   context.CancelFunc
+	deny     bool
+	expected ExecutorCredential
+	onLive   func()
 }
 
-func (s *resolvedSources) VerifyResolvedCurrent(_ context.Context, executor, permit, attempt string, a action.ActionRequest) error {
+func (s *resolvedSources) VerifyResolvedCurrent(_ context.Context, executor ExecutorCredential, permit, attempt string, a action.ActionRequest) error {
 	s.order = append(s.order, "live")
-	if executor != goodExecutorID || permit != testPermitID || attempt != testAttemptID || a.TenantID != "tenant-a" {
+	if executor != s.expected || permit != testPermitID || attempt != testAttemptID || a.TenantID != "tenant-a" {
 		return ErrLiveDenied
 	}
 	// A provider must not be able to modify the next provider's action.
@@ -28,6 +31,9 @@ func (s *resolvedSources) VerifyResolvedCurrent(_ context.Context, executor, per
 	}
 	if s.cancel != nil {
 		s.cancel()
+	}
+	if s.onLive != nil {
+		s.onLive()
 	}
 	return nil
 }
@@ -39,6 +45,14 @@ func (s *resolvedSources) InspectResolvedPreEffectLedger(_ context.Context, _, _
 	}
 	a.Arguments[0] = '!'
 	return nil
+}
+
+func expectedExecutorCredential(root, leaf []byte) ExecutorCredential {
+	return ExecutorCredential{
+		SPIFFEID:        goodExecutorID,
+		LeafSHA256:      sha256.Sum256(leaf),
+		TrustRootSHA256: sha256.Sum256(root),
+	}
 }
 
 func resolvedActionFixture() action.ActionRequest {
@@ -56,7 +70,10 @@ func resolvedActionFixture() action.ActionRequest {
 func TestResolvedGateFreshExactActionAndCancellation(t *testing.T) {
 	ca := issueTestCA(t)
 	peer := verifiedPeer(t, ca, goodExecutorID)
-	binding := Binding{ExecutorSPIFFEID: goodExecutorID, TenantID: "tenant-a", Audience: "trusted-workspace-executor", ClientRoot: ca.cert}
+	binding := ResolvedBinding{
+		Binding:           Binding{ExecutorSPIFFEID: goodExecutorID, TenantID: "tenant-a", Audience: "trusted-workspace-executor", ClientRoot: ca.cert},
+		ToolBindingDigest: resolvedActionFixture().ToolBindingDigest,
+	}
 	for _, tc := range []struct {
 		name   string
 		cancel bool
@@ -71,7 +88,7 @@ func TestResolvedGateFreshExactActionAndCancellation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			s := &resolvedSources{deny: tc.deny}
+			s := &resolvedSources{deny: tc.deny, expected: expectedExecutorCredential(ca.cert.Raw, peer.PeerCertificates[0].Raw)}
 			if tc.cancel {
 				s.cancel = cancel
 			}
@@ -98,7 +115,10 @@ func TestResolvedGateFreshExactActionAndCancellation(t *testing.T) {
 
 func TestResolvedGateRejectsIdentityAndMissingSources(t *testing.T) {
 	ca := issueTestCA(t)
-	binding := Binding{ExecutorSPIFFEID: goodExecutorID, TenantID: "tenant-a", Audience: "trusted-workspace-executor", ClientRoot: ca.cert}
+	binding := ResolvedBinding{
+		Binding:           Binding{ExecutorSPIFFEID: goodExecutorID, TenantID: "tenant-a", Audience: "trusted-workspace-executor", ClientRoot: ca.cert},
+		ToolBindingDigest: resolvedActionFixture().ToolBindingDigest,
+	}
 	s := &resolvedSources{}
 	var nilSources *resolvedSources
 	if _, err := NewResolvedGate(binding, nilSources, s); !errors.Is(err, ErrUnavailable) {
@@ -106,6 +126,13 @@ func TestResolvedGateRejectsIdentityAndMissingSources(t *testing.T) {
 	}
 	if _, err := NewResolvedGate(binding, s, nil); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("missing live authority accepted")
+	}
+	for _, digest := range []string{"", strings.Repeat("D", 64), strings.Repeat("d", 63), strings.Repeat("g", 64)} {
+		bad := binding
+		bad.ToolBindingDigest = digest
+		if _, err := NewResolvedGate(bad, s, s); !errors.Is(err, ErrUnavailable) {
+			t.Fatal("missing or malformed operator tool binding accepted")
+		}
 	}
 	g, err := NewResolvedGate(binding, s, s)
 	if err != nil {
@@ -115,6 +142,7 @@ func TestResolvedGateRejectsIdentityAndMissingSources(t *testing.T) {
 	for _, mutate := range []func(*action.ActionRequest){
 		func(a *action.ActionRequest) { a.TenantID = "tenant-b" },
 		func(a *action.ActionRequest) { a.Audience = "other-executor" },
+		func(a *action.ActionRequest) { a.ToolBindingDigest = strings.Repeat("e", 64) },
 		func(a *action.ActionRequest) { a.OperationID = "not-a-uuid" },
 		func(a *action.ActionRequest) { a.Arguments = []byte(`{"path":"x","path":"y"}`) },
 	} {

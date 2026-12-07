@@ -2,6 +2,7 @@ package admission
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -179,8 +180,17 @@ func liveRuntimePermitPreflight(t *testing.T, ctx context.Context, required func
 		t.Fatal(err)
 	}
 	const executorID = "spiffe://platform.example/ns/sandbox/sa/executor"
-	live := liveReviewerExecutorAuthority(func(ctx context.Context, peer, permitID, attemptID string, a action.ActionRequest) error {
-		if peer != executorID || permitID != permit.PermitID || attemptID != intent.AttemptID {
+	executorCert, err := tls.LoadX509KeyPair(required("GUARD_RUNTIME_EXECUTOR_CERT"), required("GUARD_RUNTIME_EXECUTOR_KEY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedCredential := executorpep.ExecutorCredential{
+		SPIFFEID:        executorID,
+		LeafSHA256:      sha256.Sum256(executorCert.Certificate[0]),
+		TrustRootSHA256: sha256.Sum256(root.Raw),
+	}
+	live := liveReviewerExecutorAuthority(func(ctx context.Context, peer executorpep.ExecutorCredential, permitID, attemptID string, a action.ActionRequest) error {
+		if peer != expectedCredential || permitID != permit.PermitID || attemptID != intent.AttemptID {
 			return executorpep.ErrLiveDenied
 		}
 		_, err := reviewBound.VerifyIssue(ctx, a)
@@ -189,7 +199,10 @@ func liveRuntimePermitPreflight(t *testing.T, ctx context.Context, required func
 		}
 		return err
 	})
-	gate, err := executorpep.NewResolvedGate(executorpep.Binding{ExecutorSPIFFEID: executorID, TenantID: resolved.TenantID, Audience: resolved.Audience, ClientRoot: root}, strict, live)
+	gate, err := executorpep.NewResolvedGate(executorpep.ResolvedBinding{
+		Binding:           executorpep.Binding{ExecutorSPIFFEID: executorID, TenantID: resolved.TenantID, Audience: resolved.Audience, ClientRoot: root},
+		ToolBindingDigest: resolved.ToolBindingDigest,
+	}, strict, live)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +230,7 @@ func liveRuntimePermitPreflight(t *testing.T, ctx context.Context, required func
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots, Certificates: []tls.Certificate{load("GUARD_RUNTIME_PEP")}}
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{load("GUARD_RUNTIME_EXECUTOR")}}}}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{executorCert}}}}
 	t.Cleanup(client.CloseIdleConnections)
 	check := func(want int) {
 		t.Helper()

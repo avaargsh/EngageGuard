@@ -30,10 +30,13 @@ func TestOCIStartGateRejectsWrongAudienceAndInvalidObjectBeforeReads(t *testing.
 	a.Capability.Version = action.SandboxOCIStartVersion
 	a.ResourceRef = b.ResourceRef()
 	a.Audience = action.SandboxOCIStartAudience
-	s := &resolvedSources{}
-	workspaceGate, err := NewResolvedGate(Binding{
-		ExecutorSPIFFEID: goodExecutorID, TenantID: a.TenantID,
-		Audience: "trusted-workspace-executor", ClientRoot: ca.cert,
+	s := &resolvedSources{expected: expectedExecutorCredential(ca.cert.Raw, peer.PeerCertificates[0].Raw)}
+	workspaceGate, err := NewResolvedGate(ResolvedBinding{
+		Binding: Binding{
+			ExecutorSPIFFEID: goodExecutorID, TenantID: a.TenantID,
+			Audience: "trusted-workspace-executor", ClientRoot: ca.cert,
+		},
+		ToolBindingDigest: a.ToolBindingDigest,
 	}, s, s)
 	if err != nil {
 		t.Fatal(err)
@@ -42,9 +45,12 @@ func TestOCIStartGateRejectsWrongAudienceAndInvalidObjectBeforeReads(t *testing.
 	if err := workspaceGate.Check(ctx, peer, testPermitID, testAttemptID, a); !errors.Is(err, ErrBlocked) {
 		t.Fatalf("workspace executor accepted OCI start: %v", err)
 	}
-	sandboxGate, err := NewResolvedGate(Binding{
-		ExecutorSPIFFEID: goodExecutorID, TenantID: a.TenantID,
-		Audience: action.SandboxOCIStartAudience, ClientRoot: ca.cert,
+	sandboxGate, err := NewResolvedGate(ResolvedBinding{
+		Binding: Binding{
+			ExecutorSPIFFEID: goodExecutorID, TenantID: a.TenantID,
+			Audience: action.SandboxOCIStartAudience, ClientRoot: ca.cert,
+		},
+		ToolBindingDigest: a.ToolBindingDigest,
 	}, s, s)
 	if err != nil {
 		t.Fatal(err)

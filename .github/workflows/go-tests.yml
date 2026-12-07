@@ -127,6 +127,23 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Require exact-source resolved executor credential qualification
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          log="$RUNNER_TEMP/resolved-executor-credential.log"
+          go test -race -count=1 -v ./internal/executorpep -run '^(TestResolvedGateExactCredentialLifecycleOverMTLS|TestResolvedGateRejectsChangedPeerCredentialDuringRead|TestResolvedGateRejectsIdentityAndMissingSources)$' | tee "$log"
+          for name in TestResolvedGateExactCredentialLifecycleOverMTLS TestResolvedGateRejectsChangedPeerCredentialDuringRead TestResolvedGateRejectsIdentityAndMissingSources; do
+            grep -F -- "--- PASS: $name (" "$log"
+          done
+          for phase in original_active same_SPIFFE_unknown_leaf rotated_old_leaf_revoked rotated_new_leaf_accepted wrong_pinned_root_observation revoked_between_live_reads authority_unavailable same_audience_different_binding; do
+            grep -F -- "--- PASS: TestResolvedGateExactCredentialLifecycleOverMTLS/$phase (" "$log"
+          done
+          grep -F 'GUARD_RESOLVED_EXECUTOR_CREDENTIAL_CANDIDATE_PASS mtls=real same_spiffe_distinct_leaf=true rotation=verified revoked=denied mid_read_revocation=denied outage=denied binding_drift=denied registry=fixture effect=absent production=false' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
       - name: Require exact-source original identity PostgreSQL candidate evidence
         shell: bash
         env:

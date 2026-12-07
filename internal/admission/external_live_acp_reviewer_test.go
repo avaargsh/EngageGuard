@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -355,11 +356,17 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 	// PEP. The live adapter re-reads actual approval state through reviewBound,
 	// but Run/Decision, risk and executor revocation authorities are fixtures.
 	const executorID = "spiffe://reviewer.test/ns/sandbox/sa/executor"
+	executorCert := loadCert("executor")
+	expectedCredential := executorpep.ExecutorCredential{
+		SPIFFEID:        executorID,
+		LeafSHA256:      sha256.Sum256(executorCert.Certificate[0]),
+		TrustRootSHA256: sha256.Sum256(root.Raw),
+	}
 	var liveReads atomic.Int32
-	live := liveReviewerExecutorAuthority(func(ctx context.Context, peer, permitID, attemptID string, a action.ActionRequest) error {
+	live := liveReviewerExecutorAuthority(func(ctx context.Context, peer executorpep.ExecutorCredential, permitID, attemptID string, a action.ActionRequest) error {
 		liveReads.Add(1)
 		digest, err := action.ActionHash(a)
-		if err != nil || peer != executorID || permitID != permit.PermitID ||
+		if err != nil || peer != expectedCredential || permitID != permit.PermitID ||
 			attemptID != intent.AttemptID || digest != hash {
 			return executorpep.ErrLiveDenied
 		}
@@ -369,9 +376,12 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 		}
 		return err
 	})
-	gate, err := executorpep.NewResolvedGate(executorpep.Binding{
-		ExecutorSPIFFEID: executorID, TenantID: resolved.TenantID,
-		Audience: resolved.Audience, ClientRoot: root,
+	gate, err := executorpep.NewResolvedGate(executorpep.ResolvedBinding{
+		Binding: executorpep.Binding{
+			ExecutorSPIFFEID: executorID, TenantID: resolved.TenantID,
+			Audience: resolved.Audience, ClientRoot: root,
+		},
+		ToolBindingDigest: resolved.ToolBindingDigest,
 	}, strict, live)
 	if err != nil {
 		t.Fatal(err)
@@ -393,7 +403,7 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 		ClientCAs: roots, Certificates: []tls.Certificate{loadCert("review-server")}}
 	pepServer.StartTLS()
 	defer pepServer.Close()
-	executor := newHTTP(loadCert("executor"))
+	executor := newHTTP(executorCert)
 	defer executor.CloseIdleConnections()
 	checkPEP := func(c *http.Client, want int, reads int32) {
 		t.Helper()
@@ -465,8 +475,8 @@ func (f liveReviewerPermitRisk) ReadCurrentRisk(context.Context, issuer.ReviewBi
 
 // Only supplied by this interop test; not an independently deployed live
 // authority or effect-time enforcement implementation.
-type liveReviewerExecutorAuthority func(context.Context, string, string, string, action.ActionRequest) error
+type liveReviewerExecutorAuthority func(context.Context, executorpep.ExecutorCredential, string, string, action.ActionRequest) error
 
-func (f liveReviewerExecutorAuthority) VerifyResolvedCurrent(ctx context.Context, peer, permitID, attemptID string, a action.ActionRequest) error {
+func (f liveReviewerExecutorAuthority) VerifyResolvedCurrent(ctx context.Context, peer executorpep.ExecutorCredential, permitID, attemptID string, a action.ActionRequest) error {
 	return f(ctx, peer, permitID, attemptID, a)
 }
