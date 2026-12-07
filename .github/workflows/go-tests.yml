@@ -140,7 +140,7 @@ jobs:
           for name in TestOriginalRuntimeIdentitySchemaCandidate TestOriginalRuntimeIdentityAtomicAcceptanceCandidate TestOriginalIdentityLegacyAdmissionFenceCandidate TestOriginalIdentityCatalogDriftCandidate TestOriginalIdentityIndependentDatabaseRolesCandidate; do
             grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/original-identity.log"
           done
-          for marker in SCHEMA TRANSACTION LEGACY_FENCE CATALOG ROLE; do
+          for marker in SCHEMA TRANSACTION LEGACY_FENCE CATALOG ROLE TX_ROLE; do
             grep -F "GUARD_ORIGINAL_IDENTITY_${marker}_CANDIDATE_PASS" "$RUNNER_TEMP/original-identity.log"
           done
           if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-identity.log"; then exit 1; fi
