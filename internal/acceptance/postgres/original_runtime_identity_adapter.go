@@ -32,3 +32,34 @@ func (w *OriginalIdentityCandidateWriter) AcceptOriginalIdentity(ctx context.Con
 	}
 	return w.store.acceptWithAttestedOriginalIdentity(ctx, w.fence, identity, key, raw)
 }
+
+// OriginalIdentityCandidateReader is an explicit internal recovery adapter.
+// The tenant scope must be trusted; this is not an authorization or RLS
+// boundary. It has no write methods and does not register a listener.
+type OriginalIdentityCandidateReader struct {
+	store *Store
+	fence originalIdentityWriterFence
+}
+
+func NewOriginalIdentityCandidateReader(db *sql.DB, schema, writerRole, readerRole string) (*OriginalIdentityCandidateReader, error) {
+	store, err := NewWithTrustedSchema(db, schema)
+	if err != nil {
+		return nil, err
+	}
+	fence := originalIdentityWriterFence{writerRole: writerRole, readerRole: readerRole}
+	if !fence.valid() {
+		return nil, ErrOriginalIdentityRoleUnsafe
+	}
+	return &OriginalIdentityCandidateReader{store: store, fence: fence}, nil
+}
+
+func (r *OriginalIdentityCandidateReader) ReadOriginalIdentity(ctx context.Context, tenant, operation string) (AcceptedSubmission, OriginalRuntimeIdentity, error) {
+	if r == nil || r.store == nil {
+		return AcceptedSubmission{}, OriginalRuntimeIdentity{}, ErrOriginalIdentityRoleUnsafe
+	}
+	evidence, err := r.store.readAttestedOriginalIdentity(ctx, r.fence, tenant, operation)
+	if err != nil {
+		return AcceptedSubmission{}, OriginalRuntimeIdentity{}, err
+	}
+	return evidence.Submission, evidence.Identity, nil
+}

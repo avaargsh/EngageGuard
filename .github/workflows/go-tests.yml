@@ -140,14 +140,22 @@ jobs:
           for name in TestOriginalRuntimeIdentitySchemaCandidate TestOriginalRuntimeIdentityAtomicAcceptanceCandidate TestOriginalIdentityLegacyAdmissionFenceCandidate TestOriginalIdentityCatalogDriftCandidate TestOriginalIdentityIndependentDatabaseRolesCandidate; do
             grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/original-identity.log"
           done
-          for marker in SCHEMA TRANSACTION LEGACY_FENCE CATALOG ROLE TX_ROLE READER ADAPTER; do
+          for marker in SCHEMA TRANSACTION LEGACY_FENCE CATALOG ROLE TX_ROLE READER ADAPTER MIDTX_DCL; do
             grep -F "GUARD_ORIGINAL_IDENTITY_${marker}_CANDIDATE_PASS" "$RUNNER_TEMP/original-identity.log"
           done
+          grep -F -- '--- PASS: TestOriginalIdentityIndependentDatabaseRolesCandidate/mid_transaction_dcl (' "$RUNNER_TEMP/original-identity.log"
           if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-identity.log"; then exit 1; fi
           go test -race -count=1 -v ./internal/admission -run '^TestBoundAdmissionIdentityCandidate$' | tee "$RUNNER_TEMP/original-bound-admission.log"
           grep -F -- '--- PASS: TestBoundAdmissionIdentityCandidate (' "$RUNNER_TEMP/original-bound-admission.log"
           grep -F 'GUARD_BOUND_ADMISSION_CONTRACT_CANDIDATE_PASS' "$RUNNER_TEMP/original-bound-admission.log"
           if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-bound-admission.log"; then exit 1; fi
+          go test -race -count=1 -v ./internal/admission -run '^(TestIsolatedBoundAdmissionPostgresFixture|TestLiveBoundAdmissionCandidate)$' | tee "$RUNNER_TEMP/original-bound-live.log"
+          for name in TestIsolatedBoundAdmissionPostgresFixture TestLiveBoundAdmissionCandidate; do
+            grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/original-bound-live.log"
+          done
+          grep -F 'GUARD_BOUND_ADMISSION_ISOLATED_FIXTURE_PASS' "$RUNNER_TEMP/original-bound-live.log"
+          grep -F 'GUARD_BOUND_ADMISSION_LIVE_CANDIDATE_PASS' "$RUNNER_TEMP/original-bound-live.log"
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-bound-live.log"; then exit 1; fi
           go test -race -count=1 -v ./internal/acceptance/postgres -run '^TestPermitIssuerAndClaimerRoleSeparation$/^original_identity_candidate_acl$' | tee "$RUNNER_TEMP/original-identity-permit-acl.log"
           grep -F -- '--- PASS: TestPermitIssuerAndClaimerRoleSeparation/original_identity_candidate_acl (' "$RUNNER_TEMP/original-identity-permit-acl.log"
           grep -F 'GUARD_ORIGINAL_IDENTITY_PERMIT_ACL_CANDIDATE_PASS' "$RUNNER_TEMP/original-identity-permit-acl.log"
