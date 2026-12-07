@@ -247,7 +247,6 @@ func TestPermitIssuerAndClaimerRoleSeparation(t *testing.T) {
 		}
 		t.Log("GUARD_ORIGINAL_IDENTITY_PERMIT_ACL_CANDIDATE_PASS issuer=denied claimer=denied restored=true production=false")
 	})
-
 }
 
 // TestPermitRoleSeparationDoesNotTrustTemporaryRelationShadow reproduces a
