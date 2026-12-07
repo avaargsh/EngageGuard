@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -28,14 +27,14 @@ const originalRestartChildEnv = "GUARD_ORIGINAL_RESTART_CHILD"
 
 type originalRestartInput struct {
 	DSN, Schema, WriterRole, ReaderRole, Key string
-	Identity postgres.OriginalRuntimeIdentity
-	Raw []byte
+	Identity                                 postgres.OriginalRuntimeIdentity
+	Raw                                      []byte
 }
 
 type originalRestartReceipt struct {
 	PID, BackendPID int
-	Operation postgres.Operation
-	Created bool
+	Operation       postgres.Operation
+	Created         bool
 }
 
 // The helper runs in a fresh OS process, with only restricted writer
@@ -181,7 +180,7 @@ func TestOriginalIdentityProcessRestartCandidate(t *testing.T) {
 		t.Fatalf("expected process termination: %v", err)
 	}
 	status, ok := exitErr.Sys().(syscall.WaitStatus)
-	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL || ctx.Err() != nil {
 		t.Fatalf("expected SIGKILL: %v", status)
 	}
 	// Confirm the killed process's database session is actually gone.
@@ -225,7 +224,7 @@ func TestOriginalIdentityProcessRestartCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	if ops != 1 || snapshots != 1 || identities != 1 || events != 1 || permits != 0 {
-		t.Fatal(fmt.Sprintf("restart ledger counts: %d %d %d %d %d", ops, snapshots, identities, events, permits))
+		t.Fatalf("restart ledger counts: %d %d %d %d %d", ops, snapshots, identities, events, permits)
 	}
 	t.Log("GUARD_ORIGINAL_IDENTITY_PROCESS_RESTART_CANDIDATE_PASS sigkill=real fresh_process=true backend_replaced=true replay=exact records=1 permits=0 identity=fixture production=false")
 }
