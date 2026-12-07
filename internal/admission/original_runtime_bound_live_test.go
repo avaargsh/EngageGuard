@@ -17,6 +17,15 @@ import (
 	"github.com/avaargsh/EngageGuard/internal/action"
 )
 
+// Stateless fixture: network requests may be handled by different goroutines.
+type liveBoundVerifierFixture struct {
+	err error
+}
+
+func (f liveBoundVerifierFixture) VerifySubmission(_ context.Context, _ Principal, _ action.ActionSubmission) error {
+	return f.err
+}
+
 func TestLiveBoundAdmissionCandidate(t *testing.T) {
 	schema, writerRole, readerRole, admin, writer, reader := isolatedBoundAdmissionPostgres(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -43,7 +52,7 @@ func TestLiveBoundAdmissionCandidate(t *testing.T) {
 	}
 	// Only the test uses this opt-in transport; the existing production
 	// server constructor remains unchanged. RunVerifier is a fixture.
-	handler := newBoundAdmissionCandidateHandler(resolver, &fakeVerifier{}, adapter)
+	handler := newBoundAdmissionCandidateHandler(resolver, liveBoundVerifierFixture{}, adapter)
 	start := func(h http.Handler) string {
 		t.Helper()
 		server, err := newVerifiedGuardMTLSHTTPServer("127.0.0.1:0", h, serverCert, clientRoots)
@@ -111,8 +120,8 @@ func TestLiveBoundAdmissionCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request(start(newBoundAdmissionCandidateHandler(changedResolver, &fakeVerifier{}, adapter)), clientCert, goodBody(), http.StatusConflict)
-	request(start(newBoundAdmissionCandidateHandler(resolver, &fakeVerifier{err: ErrForbidden}, adapter)), clientCert, goodBody(), http.StatusForbidden)
+	request(start(newBoundAdmissionCandidateHandler(changedResolver, liveBoundVerifierFixture{}, adapter)), clientCert, goodBody(), http.StatusConflict)
+	request(start(newBoundAdmissionCandidateHandler(resolver, liveBoundVerifierFixture{err: ErrForbidden}, adapter)), clientCert, goodBody(), http.StatusForbidden)
 	got, identity, err := source.ReadOriginalIdentity(ctx, p.TenantID, first["operation_id"])
 	pin := sha256.Sum256(clientCA.Raw)
 	digest, digestErr := action.SubmissionDigest([]byte(goodBody()))
