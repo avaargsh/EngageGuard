@@ -92,6 +92,21 @@ jobs:
           git -C acp diff --check
           # The checkout remains source-pinned; only the disposable test driver
           # grants the new least-privilege SELECT and verifies its ACL.
+      - name: Wire exact pinned four-authority test drivers
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(git -C runtime-api status --porcelain)"
+          test -z "$(git -C decision status --porcelain)"
+          python3 guard/testdata/interop/wire-four-authority-fixtures.py "$GITHUB_WORKSPACE"
+          driver=internal/runtimeinspect/acp_guard_execution_live_test.go
+          test ! -e "acp/$driver"
+          cp "guard/testdata/interop/acp_guard_execution_live_test.go" "acp/$driver"
+          cmp "guard/testdata/interop/acp_guard_execution_live_test.go" "acp/$driver"
+          test "$(git -C acp diff --name-only | sort)" = "$(printf '%s\n' internal/runtimeinspect/cross_service_process_test.go internal/runtimeinspect/live_runtime_decision_test.go | sort)"
+          test "$(git -C runtime-api diff --name-only)" = 'internal/store/postgres/decision_checkpoint_temporal_e2e_test.go'
+          test "$(git -C decision diff --name-only)" = 'internal/evidenceauthority/external_live_decision_test.go'
+          for repo in acp runtime-api decision; do git -C "$repo" diff --check; done
       - name: Create separate authoritative databases
         env:
           PGPASSWORD: acp-test-only
@@ -110,6 +125,9 @@ jobs:
       - name: Compile actual Runtime Decision authority process
         working-directory: runtime-api
         run: go build -trimpath -o "$RUNNER_TEMP/runtime-decision-authority" ./cmd/decision-authority-api
+      - name: Compile actual Runtime Guard execution authority process
+        working-directory: runtime-api
+        run: go build -trimpath -o "$RUNNER_TEMP/runtime-guard-authority" ./cmd/guard-authority-api
       - name: Compile actual Temporal integration driver
         working-directory: runtime-api
         run: go test -race -c -o "$RUNNER_TEMP/runtime-temporal-acceptance" ./internal/store/postgres
@@ -122,8 +140,8 @@ jobs:
       - name: Compile actual EngageGuard mTLS DecisionPlanClient driver
         working-directory: guard
         run: go test -race -c -o "$RUNNER_TEMP/live-guard-client" ./internal/admission
-      # Scope: independently compiled Decision client only. No composed verifier,
-      # Permit issuance, protected workspace effect or production recovery claim.
+      # Scope: four independent live authority reads on one Run, including
+      # fixture-controlled postflight drift. No admission write, Permit or effect.
       - name: Execute live OAuth to same Run Temporal recovery and Decision acceptance
         working-directory: acp
         env:
@@ -131,6 +149,8 @@ jobs:
           ACP_LIVE_DECISION: '1'
           ACP_LIVE_GUARD_STEP: '1'
           ACP_LIVE_GUARD_CLIENT: '1'
+          ACP_LIVE_GUARD_COMPOSED: '1'
+          ACP_RUNTIME_GUARD_AUTHORITY_BIN: ${{ runner.temp }}/runtime-guard-authority
           ACP_GUARD_TEST_BIN: ${{ runner.temp }}/live-guard-client
           ACP_LIVE_CONTINUATION: '1'
           ACP_RUNTIME_DECISION_AUTHORITY_BIN: ${{ runner.temp }}/runtime-decision-authority
@@ -147,6 +167,17 @@ jobs:
           set -euo pipefail
           bash ../issuer-fixture/scripts/test-real-oidc-admission.sh golden-path | tee "$RUNNER_TEMP/same-run-live.log"
           grep -F 'SAME_RUN_RUNTIME_CURRENT_ATTEMPT_ACL_PASS select=allowed write=denied' "$RUNNER_TEMP/same-run-live.log"
+          grep -F 'ACP_RUNTIME_GUARD_EXECUTION_FIXTURE_READY independent_login=true current_attempt_select=true write_denied=true listener=real production=false' "$RUNNER_TEMP/same-run-live.log"
+          python3 - "$RUNNER_TEMP/same-run-live.log" <<'PY'
+          import pathlib, re, sys
+          raw = pathlib.Path(sys.argv[1]).read_text()
+          found = re.findall(r'GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase=(verified|postflight|revoked) run=([0-9a-f-]{36}) ', raw)
+          phases = {phase for phase, _ in found}
+          runs = {run for _, run in found}
+          assert phases == {"verified", "postflight", "revoked"} and len(runs) == 1, (phases, runs)
+          assert "--- PASS: TestExternalLiveComposedRunVerifier " in raw
+          print("GUARD_FOUR_AUTHORITY_SAME_RUN_GATE_PASS run=" + next(iter(runs)) + " phases=3 production=false")
+          PY
 
   reviewer-authority:
     runs-on: ubuntu-latest
