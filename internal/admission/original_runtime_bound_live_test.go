@@ -54,7 +54,7 @@ func TestLiveBoundAdmissionCandidate(t *testing.T) {
 	// Only the test uses this opt-in transport; the existing production
 	// server constructor remains unchanged. RunVerifier is a fixture.
 	handler := newBoundAdmissionCandidateHandler(resolver, liveBoundVerifierFixture{}, adapter)
-	start := func(h http.Handler) string {
+	start := func(t *testing.T, h http.Handler) string {
 		t.Helper()
 		server, err := newVerifiedGuardMTLSHTTPServer("127.0.0.1:0", h, serverCert, clientRoots)
 		if err != nil {
@@ -74,8 +74,8 @@ func TestLiveBoundAdmissionCandidate(t *testing.T) {
 		})
 		return "https://" + ln.Addr().String() + "/v1/action-submissions"
 	}
-	endpoint := start(handler)
-	request := func(url string, cert tls.Certificate, body, key string, want int) map[string]string {
+	endpoint := start(t, handler)
+	request := func(t *testing.T, url string, cert tls.Certificate, body, key string, want int) map[string]string {
 		t.Helper()
 		transport := &http.Transport{TLSClientConfig: &tls.Config{
 			RootCAs: serverRoots, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13,
@@ -108,21 +108,21 @@ func TestLiveBoundAdmissionCandidate(t *testing.T) {
 		}
 		return receipt
 	}
-	first := request(endpoint, clientCert, goodBody(), "live-bound-key", http.StatusCreated)
-	replay := request(endpoint, clientCert, goodBody(), "live-bound-key", http.StatusOK)
+	first := request(t, endpoint, clientCert, goodBody(), "live-bound-key", http.StatusCreated)
+	replay := request(t, endpoint, clientCert, goodBody(), "live-bound-key", http.StatusOK)
 	if first["operation_id"] != replay["operation_id"] {
 		t.Fatal("replay created a different operation")
 	}
-	request(endpoint, foreignCert, goodBody(), "live-bound-key", http.StatusUnauthorized)
-	request(endpoint, clientCert, strings.Replace(goodBody(), "docs/a.txt", "docs/b.txt", 1), "live-bound-key", http.StatusConflict)
+	request(t, endpoint, foreignCert, goodBody(), "live-bound-key", http.StatusUnauthorized)
+	request(t, endpoint, clientCert, strings.Replace(goodBody(), "docs/a.txt", "docs/b.txt", 1), "live-bound-key", http.StatusConflict)
 	rebound := p
 	rebound.WorkloadID = "changed-workload"
 	changedResolver, err := NewSPIFFEMTLSResolver("platform.example", map[string]Principal{runtimeSPIFFE: rebound}, clientCA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	request(start(newBoundAdmissionCandidateHandler(changedResolver, liveBoundVerifierFixture{}, adapter)), clientCert, goodBody(), "live-bound-key", http.StatusConflict)
-	request(start(newBoundAdmissionCandidateHandler(resolver, liveBoundVerifierFixture{err: ErrForbidden}, adapter)), clientCert, goodBody(), "live-bound-key", http.StatusForbidden)
+	request(t, start(t, newBoundAdmissionCandidateHandler(changedResolver, liveBoundVerifierFixture{}, adapter)), clientCert, goodBody(), "live-bound-key", http.StatusConflict)
+	request(t, start(t, newBoundAdmissionCandidateHandler(resolver, liveBoundVerifierFixture{err: ErrForbidden}, adapter)), clientCert, goodBody(), "live-bound-key", http.StatusForbidden)
 	got, identity, err := source.ReadOriginalIdentity(ctx, p.TenantID, first["operation_id"])
 	pin := sha256.Sum256(clientCA.Raw)
 	digest, digestErr := action.SubmissionDigest([]byte(goodBody()))
@@ -155,7 +155,7 @@ func TestLiveBoundAdmissionCandidate(t *testing.T) {
 		// connection before sending any HTTP status or body to the client.
 		// The handler's real database commit has already returned here.
 		captured := make(chan *httptest.ResponseRecorder, 1)
-		dropEndpoint := start(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dropEndpoint := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, r)
 			select {
@@ -209,12 +209,12 @@ func TestLiveBoundAdmissionCandidate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		retryEndpoint := start(newBoundAdmissionCandidateHandler(resolver, liveBoundVerifierFixture{}, recreated))
-		recovered := request(retryEndpoint, clientCert, goodBody(), lostKey, http.StatusOK)
+		retryEndpoint := start(t, newBoundAdmissionCandidateHandler(resolver, liveBoundVerifierFixture{}, recreated))
+		recovered := request(t, retryEndpoint, clientCert, goodBody(), lostKey, http.StatusOK)
 		if recovered["operation_id"] != lost["operation_id"] {
 			t.Fatal("response-loss retry returned a different operation")
 		}
-		request(start(newBoundAdmissionCandidateHandler(resolver, liveBoundVerifierFixture{err: ErrForbidden}, recreated)),
+		request(t, start(t, newBoundAdmissionCandidateHandler(resolver, liveBoundVerifierFixture{err: ErrForbidden}, recreated)),
 			clientCert, goodBody(), lostKey, http.StatusForbidden)
 		var actualOps, actualSnapshots, actualIdentities, actualEvents, actualPermits int
 		if err := admin.QueryRowContext(ctx, `SELECT
