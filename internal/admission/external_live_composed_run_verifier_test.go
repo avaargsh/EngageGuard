@@ -84,7 +84,7 @@ func TestExternalLiveComposedRunVerifier(t *testing.T) {
 		SchemaVersion: "action-submission.v1", RunID: runID,
 		DecisionID: required("DECISION_ID"), PlanID: required("PLAN_ID"),
 		PlanHash: required("PLAN_HASH"), StepID: required("STEP_ID"),
-		Capability: action.ActionCapabilitySelector{ID: required("CAP_ID"), Version: required("CAP_VERSION")},
+		Capability:  action.ActionCapabilitySelector{ID: required("CAP_ID"), Version: required("CAP_VERSION")},
 		ResourceRef: required("RESOURCE"), Arguments: json.RawMessage("{}"),
 	}
 	if err := submission.Validate(); err != nil {
