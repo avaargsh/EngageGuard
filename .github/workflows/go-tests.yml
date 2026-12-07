@@ -136,11 +136,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
           echo "ORIGINAL_IDENTITY_SOURCE_HEAD=$(git rev-parse HEAD)"
           test -n "$GUARD_PG_DSN"
-          go test -race -count=1 -v ./internal/acceptance/postgres -run '^(TestOriginalRuntimeIdentitySchemaCandidate|TestOriginalRuntimeIdentityAtomicAcceptanceCandidate|TestOriginalIdentityLegacyAdmissionFenceCandidate|TestOriginalIdentityCatalogDriftCandidate)$' | tee "$RUNNER_TEMP/original-identity.log"
-          for name in TestOriginalRuntimeIdentitySchemaCandidate TestOriginalRuntimeIdentityAtomicAcceptanceCandidate TestOriginalIdentityLegacyAdmissionFenceCandidate TestOriginalIdentityCatalogDriftCandidate; do
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^(TestOriginalRuntimeIdentitySchemaCandidate|TestOriginalRuntimeIdentityAtomicAcceptanceCandidate|TestOriginalIdentityLegacyAdmissionFenceCandidate|TestOriginalIdentityCatalogDriftCandidate|TestOriginalIdentityIndependentDatabaseRolesCandidate)$' | tee "$RUNNER_TEMP/original-identity.log"
+          for name in TestOriginalRuntimeIdentitySchemaCandidate TestOriginalRuntimeIdentityAtomicAcceptanceCandidate TestOriginalIdentityLegacyAdmissionFenceCandidate TestOriginalIdentityCatalogDriftCandidate TestOriginalIdentityIndependentDatabaseRolesCandidate; do
             grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/original-identity.log"
           done
-          for marker in SCHEMA TRANSACTION LEGACY_FENCE CATALOG; do
+          for marker in SCHEMA TRANSACTION LEGACY_FENCE CATALOG ROLE; do
             grep -F "GUARD_ORIGINAL_IDENTITY_${marker}_CANDIDATE_PASS" "$RUNNER_TEMP/original-identity.log"
           done
           if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-identity.log"; then exit 1; fi
