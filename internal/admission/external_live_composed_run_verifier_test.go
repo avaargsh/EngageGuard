@@ -16,7 +16,7 @@ import (
 )
 
 // The barrier is strictly test-side: only after the real ACP capability
-// read succeeds can the isolated controller change the Runtime breaker.
+// read succeeds can the isolated controller revoke the Runtime reader ACL.
 type liveComposedCapabilityBarrier struct {
 	client  *ACPCapabilityClient
 	dir     string
@@ -55,7 +55,25 @@ func (b *liveComposedCapabilityBarrier) VerifyCapabilityAccess(ctx context.Conte
 	if err := os.WriteFile(filepath.Join(b.dir, "postflight-capability-verified"), []byte(b.runID), 0600); err != nil {
 		return err
 	}
-	return waitLiveComposedMarker(ctx, b.dir, "postflight-breaker-changed", b.runID)
+	return waitLiveComposedMarker(ctx, b.dir, "postflight-execution-acl-revoked", b.runID)
+}
+
+// Observe the actual Runtime execution client, without replacing its result.
+type liveComposedExecutionProbe struct {
+	client *RuntimeGuardExecutionAuthorityClient
+	calls  int
+	first  error
+	last   error
+}
+
+func (p *liveComposedExecutionProbe) GetGuardExecutionAuthority(ctx context.Context, tenant, runID, turnID string) (RuntimeExecutionAuthoritySnapshot, error) {
+	got, err := p.client.GetGuardExecutionAuthority(ctx, tenant, runID, turnID)
+	p.calls++
+	if p.calls == 1 {
+		p.first = err
+	}
+	p.last = err
+	return got, err
 }
 
 // The external test driver requires four independently authenticated live
@@ -119,7 +137,9 @@ func TestExternalLiveComposedRunVerifier(t *testing.T) {
 		t.Fatal("unsupported four-authority phase")
 	}
 	var capability CapabilityAuthority = capabilityClient
+	var executionAuthority RuntimeExecutionAuthority = executionClient
 	var barrier *liveComposedCapabilityBarrier
+	var probe *liveComposedExecutionProbe
 	if expect == "postflight" {
 		dir := required("SYNC_DIR")
 		if !filepath.IsAbs(dir) {
@@ -127,8 +147,10 @@ func TestExternalLiveComposedRunVerifier(t *testing.T) {
 		}
 		barrier = &liveComposedCapabilityBarrier{client: capabilityClient, dir: dir, runID: runID}
 		capability = barrier
+		probe = &liveComposedExecutionProbe{client: executionClient}
+		executionAuthority = probe
 	}
-	verifier, err := NewComposedRunVerifier(runClient, decisionClient, capability, executionClient)
+	verifier, err := NewComposedRunVerifier(runClient, decisionClient, capability, executionAuthority)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,8 +199,9 @@ func TestExternalLiveComposedRunVerifier(t *testing.T) {
 		}
 		t.Logf("GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase=verified run=%s runtime_run=live decision=live runtime_execution=live acp=live principal=fixture admission_write=false production=false", runID)
 	case "postflight":
-		if !barrier.reached || !errors.Is(got, ErrForbidden) {
-			t.Fatalf("postflight did not deny after real capability verification: reached=%v err=%v", barrier.reached, got)
+		if !barrier.reached || probe.calls != 2 || probe.first != nil ||
+			!errors.Is(probe.last, ErrAuthorityUnavailable) || !errors.Is(got, ErrAuthorityUnavailable) || ctx.Err() != nil {
+			t.Fatalf("postflight did not fail closed on actual execution reader outage: reached=%v calls=%d first=%v last=%v err=%v", barrier.reached, probe.calls, probe.first, probe.last, got)
 		}
 		if err := os.WriteFile(filepath.Join(barrier.dir, "postflight-denied"), []byte(runID), 0600); err != nil {
 			t.Fatal(err)
@@ -193,7 +216,7 @@ func TestExternalLiveComposedRunVerifier(t *testing.T) {
 		if err := restored.VerifySubmission(ctx, principal, submission); err != nil {
 			t.Fatalf("real authority failed to recover after fixture restore: %v", err)
 		}
-		t.Logf("GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase=postflight run=%s capability=live drift=denied restored=true admission_write=false production=false", runID)
+		t.Logf("GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase=postflight run=%s capability=live execution_acl=unavailable fail_closed=true restored=true admission_write=false production=false", runID)
 	case "revoked":
 		if !errors.Is(got, ErrForbidden) {
 			t.Fatalf("revoked same-Run did not return explicit denial: %v", got)
