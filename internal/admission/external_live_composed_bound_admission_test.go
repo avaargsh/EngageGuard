@@ -253,7 +253,6 @@ func acceptedOperationID(id string) bool {
 func qualifyOriginalIdentityReviewSource(t *testing.T, ctx context.Context, reader *postgres.OriginalIdentityCandidateReader, resolver *SPIFFEMTLSResolver, clientCA *x509.Certificate, verifier *ComposedRunVerifier, principal Principal, submission action.ActionSubmission, operation, phase string) {
 	t.Helper()
 	fixture := currentReviewBindings{
-		HumanSubjectID:    "review-human-fixture",
 		ToolBindingDigest: strings.Repeat("b", 64),
 		Audience:          "review-audience-fixture",
 	}
@@ -285,8 +284,10 @@ func qualifyOriginalIdentityReviewSource(t *testing.T, ctx context.Context, read
 	}
 	switch phase {
 	case "verified":
-		if fixture.HumanSubjectID == principal.SubjectID {
-			t.Fatal("fixture must distinguish human and transport subjects")
+		expectedSubject := os.Getenv("GUARD_COMPOSED_EXPECTED_ACP_SUBJECT")
+		expectedActor := os.Getenv("GUARD_COMPOSED_EXPECTED_ACP_ACTOR")
+		if expectedSubject == "" || expectedActor == "" || expectedSubject == principal.SubjectID || expectedActor == principal.ActorID {
+			t.Fatal("ACP admission and Runtime transport identities must be independent")
 		}
 		run, err := verifier.run.GetRunSafetySnapshot(ctx, principal.TenantID, submission.RunID)
 		if err != nil {
@@ -296,14 +297,21 @@ func qualifyOriginalIdentityReviewSource(t *testing.T, ctx context.Context, read
 		if !ok {
 			t.Fatal("expected the actual pinned ACP capability client")
 		}
-		observed, err := client.observeCapabilityAccess(ctx, principal, run, submission)
+		observed, err := client.observeReviewCapabilityAccess(ctx, principal, run, submission)
 		if err != nil {
 			t.Fatalf("independent live ACP observation: %v", err)
+		}
+		if observed.SubjectID != expectedSubject {
+			t.Fatal("ACP review receipt did not bind the accepted admission subject")
+		}
+		legacy, err := client.observeCapabilityAccess(ctx, principal, run, submission)
+		if err != nil || legacy.SubjectID != "" || legacy.ContractSHA256 != observed.ContractSHA256 || legacy.PolicyRevision != observed.PolicyRevision {
+			t.Fatalf("legacy ACP receipt must remain subject-free: %v", err)
 		}
 		expected := action.ActionRequest{
 			SchemaVersion:     "action-request.v1",
 			TenantID:          principal.TenantID,
-			SubjectID:         fixture.HumanSubjectID,
+			SubjectID:         expectedSubject,
 			ActorID:           principal.ActorID,
 			WorkloadID:        principal.WorkloadID,
 			AgentID:           run.AgentID,
@@ -326,7 +334,8 @@ func qualifyOriginalIdentityReviewSource(t *testing.T, ctx context.Context, read
 		}
 		got, err := source.ResolveReviewAction(ctx, accepted)
 		if err != nil || got.Capability.ContractSHA256 != observed.ContractSHA256 ||
-			got.PolicyVersion != observed.PolicyRevision || !action.ApprovalMatchesActionHash(hash, got) || calls != 1 {
+			got.PolicyVersion != observed.PolicyRevision || got.SubjectID != expectedSubject ||
+			got.ActorID != principal.ActorID || got.WorkloadID != principal.WorkloadID || !action.ApprovalMatchesActionHash(hash, got) || calls != 1 {
 			t.Fatalf("original review action not bound to exact expected hash: %v calls=%d", err, calls)
 		}
 		evidence, err := NewReviewerActionEvidenceResolver(source, source)
@@ -412,7 +421,7 @@ func qualifyOriginalIdentityReviewSource(t *testing.T, ctx context.Context, read
 			t.Fatal("error-only capability authority must not resolve review")
 		}
 		qualifyReviewCapabilityDrift(t, ctx, reader, resolver, verifier, principal, submission, accepted, run, observed, fixture)
-		t.Logf("GUARD_ORIGINAL_REVIEW_SOURCE_CANDIDATE_PASS phase=verified run=%s operation=%s identity=attested authority=live acp_contract_policy=live remaining_bindings=fixture evidence=verified mismatches=denied wrong_policy=denied production=false", submission.RunID, operation)
+		t.Logf("GUARD_ORIGINAL_REVIEW_SOURCE_CANDIDATE_PASS phase=verified run=%s operation=%s identity=attested authority=live acp_contract_policy_subject=live distinct_transport=true candidate_route=fixture_only remaining_bindings=fixture evidence=verified mismatches=denied wrong_policy=denied production=false", submission.RunID, operation)
 	case "revoked":
 		expectDenied(source, accepted)
 		again, err := source.ReadAcceptedSubmission(ctx, principal.TenantID, operation)
@@ -431,25 +440,31 @@ func qualifyOriginalIdentityReviewSource(t *testing.T, ctx context.Context, read
 // accepted original identity stay live and unchanged.
 func qualifyReviewCapabilityDrift(t *testing.T, ctx context.Context, reader *postgres.OriginalIdentityCandidateReader, resolver *SPIFFEMTLSResolver, verifier *ComposedRunVerifier, principal Principal, submission action.ActionSubmission, accepted postgres.AcceptedSubmission, run RunSafetySnapshot, observed acpCapabilityObservation, remaining currentReviewBindings) {
 	t.Helper()
-	for _, field := range []string{"contract", "policy"} {
+	for _, field := range []string{"contract", "policy", "subject"} {
 		t.Run("acp_"+field+"_drift", func(t *testing.T) {
 			first := capabilityReceiptFixture{
-				SchemaVersion: acpCapabilitySchema, RunID: run.RunID,
+				SchemaVersion: acpReviewCapabilitySchema, RunID: run.RunID,
 				AgentID: run.AgentID, AgentReleaseID: run.AgentReleaseID, SessionID: run.SessionID,
 				CapabilityID: submission.Capability.ID, CapabilityVersion: submission.Capability.Version,
 				ContractSHA256: observed.ContractSHA256, PolicyRevision: observed.PolicyRevision,
-				ResourceRef: submission.ResourceRef, Status: "VERIFIED",
+				ResourceRef: submission.ResourceRef, Status: "VERIFIED", SubjectID: observed.SubjectID,
 			}
 			second := first
-			if field == "contract" {
+			switch field {
+			case "contract":
 				second.ContractSHA256 = strings.Repeat("f", 64)
 				if second.ContractSHA256 == first.ContractSHA256 {
 					second.ContractSHA256 = strings.Repeat("e", 64)
 				}
-			} else {
+			case "policy":
 				second.PolicyRevision = "review-drift-policy"
 				if second.PolicyRevision == first.PolicyRevision {
 					second.PolicyRevision = "review-drift-policy-2"
+				}
+			case "subject":
+				second.SubjectID = "review-drift-subject"
+				if second.SubjectID == first.SubjectID {
+					second.SubjectID = "review-drift-subject-2"
 				}
 			}
 			serverCert, roots := safetyServerCert(t, testACPPeer)
@@ -457,7 +472,7 @@ func qualifyReviewCapabilityDrift(t *testing.T, ctx context.Context, reader *pos
 			clientCert := newTestTLSLeaf(t, ca, signer, true, testGuardPeer)
 			var wireCalls atomic.Int32
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPost || r.URL.Path != testACPPath {
+				if r.Method != http.MethodPost || r.URL.Path != acpReviewCapabilityPath {
 					http.Error(w, "unexpected route", http.StatusNotFound)
 					return
 				}
@@ -506,7 +521,7 @@ func qualifyReviewCapabilityDrift(t *testing.T, ctx context.Context, reader *pos
 			}
 			got, err = source.ResolveReviewAction(ctx, accepted)
 			if err != nil || got.OperationID != accepted.Operation.OperationID ||
-				got.Capability.ContractSHA256 != observed.ContractSHA256 || got.PolicyVersion != observed.PolicyRevision ||
+				got.Capability.ContractSHA256 != observed.ContractSHA256 || got.PolicyVersion != observed.PolicyRevision || got.SubjectID != observed.SubjectID ||
 				calls != 2 || wireCalls.Load() != 4 {
 				t.Fatalf("stable ACP receipt did not recover after %s drift: err=%v remaining=%d wire=%d", field, err, calls, wireCalls.Load())
 			}

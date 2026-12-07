@@ -108,7 +108,7 @@ func validRuntimeIdentity(value string) bool {
 func (v *ComposedRunVerifier) VerifySubmission(
 	ctx context.Context, principal Principal, submission action.ActionSubmission,
 ) error {
-	_, err := v.verifySubmission(ctx, principal, submission)
+	_, err := v.verifySubmission(ctx, principal, submission, false)
 	return err
 }
 
@@ -122,7 +122,7 @@ type verifiedRunAuthority struct {
 }
 
 func (v *ComposedRunVerifier) verifySubmission(
-	ctx context.Context, principal Principal, submission action.ActionSubmission,
+	ctx context.Context, principal Principal, submission action.ActionSubmission, review bool,
 ) (verifiedRunAuthority, error) {
 	var zero verifiedRunAuthority
 	if v == nil || nilAuthority(v.run) || nilAuthority(v.decision) ||
@@ -199,7 +199,13 @@ func (v *ComposedRunVerifier) verifySubmission(
 	// pair is established. It is not allowed to supply or change that pair.
 	var capability acpCapabilityObservation
 	if client, ok := v.capability.(*ACPCapabilityClient); ok {
-		capability, err = client.observeCapabilityAccess(ctx, principal, snapshot, submission)
+		if review {
+			capability, err = client.observeReviewCapabilityAccess(ctx, principal, snapshot, submission)
+		} else {
+			capability, err = client.observeCapabilityAccess(ctx, principal, snapshot, submission)
+		}
+	} else if review {
+		return zero, ErrAuthorityUnavailable
 	} else {
 		// An error-only capability verifier is sufficient for admission, not
 		// for reconstructing an ActionRequest with authoritative ACP fields.

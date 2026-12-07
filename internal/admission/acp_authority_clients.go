@@ -20,6 +20,8 @@ import (
 const (
 	acpCapabilitySchema                    = "acp.guard-capability.v1"
 	acpCapabilityPath                      = "/internal/v1/guard-capabilities:verify"
+	acpReviewCapabilitySchema              = "acp.guard-capability.v2"
+	acpReviewCapabilityPath                = "/internal/v2/guard-capabilities:verify"
 	acpProtectedWorkspaceSchema            = "acp.guard-protected-workspace.v1"
 	acpProtectedWorkspacePath              = "/internal/v1/guard-protected-workspaces:verify"
 	acpReadOnlyCapabilityID                = "sre.metrics.read"
@@ -228,6 +230,7 @@ type acpCapabilityReceipt struct {
 	PolicyRevision    string `json:"policy_revision"`
 	ResourceRef       string `json:"resource_ref"`
 	Status            string `json:"status"`
+	SubjectID         string `json:"subject_id,omitempty"`
 }
 
 // validACPAuthorityIdentifier applies the same printable-ASCII boundary to
@@ -272,6 +275,7 @@ func (c *ACPCapabilityClient) CloseIdleConnections() {
 type acpCapabilityObservation struct {
 	ContractSHA256 string
 	PolicyRevision string
+	SubjectID      string
 }
 
 func (c *ACPCapabilityClient) VerifyCapabilityAccess(
@@ -283,6 +287,20 @@ func (c *ACPCapabilityClient) VerifyCapabilityAccess(
 
 func (c *ACPCapabilityClient) observeCapabilityAccess(
 	ctx context.Context, principal Principal, run RunSafetySnapshot, submission action.ActionSubmission,
+) (acpCapabilityObservation, error) {
+	return c.observeCapability(ctx, principal, run, submission, false)
+}
+
+// Review needs the original ACP admission subject. The v1 receipt cannot
+// establish it, and there is deliberately no fallback or Runtime inference.
+func (c *ACPCapabilityClient) observeReviewCapabilityAccess(
+	ctx context.Context, principal Principal, run RunSafetySnapshot, submission action.ActionSubmission,
+) (acpCapabilityObservation, error) {
+	return c.observeCapability(ctx, principal, run, submission, true)
+}
+
+func (c *ACPCapabilityClient) observeCapability(
+	ctx context.Context, principal Principal, run RunSafetySnapshot, submission action.ActionSubmission, review bool,
 ) (acpCapabilityObservation, error) {
 	var zero acpCapabilityObservation
 	if c == nil || c.base == nil || c.base.http == nil || ctx == nil {
@@ -310,15 +328,19 @@ func (c *ACPCapabilityClient) observeCapabilityAccess(
 		return zero, ErrForbidden
 	}
 
+	schema, path := acpCapabilitySchema, acpCapabilityPath
+	if review {
+		schema, path = acpReviewCapabilitySchema, acpReviewCapabilityPath
+	}
 	payload := acpCapabilityRequest{
-		SchemaVersion: acpCapabilitySchema,
+		SchemaVersion: schema,
 		RunID:         run.RunID, AgentID: run.AgentID,
 		AgentReleaseID: run.AgentReleaseID, SessionID: run.SessionID,
 		CapabilityID:      submission.Capability.ID,
 		CapabilityVersion: submission.Capability.Version,
 		ResourceRef:       submission.ResourceRef,
 	}
-	response, err := c.base.postJSON(ctx, acpCapabilityPath, payload)
+	response, err := c.base.postJSON(ctx, path, payload)
 	if err != nil {
 		return zero, ErrAuthorityUnavailable
 	}
@@ -335,7 +357,7 @@ func (c *ACPCapabilityClient) observeCapabilityAccess(
 	}
 	var receipt acpCapabilityReceipt
 	if decodeCanonicalACPReceipt(raw, &receipt) != nil ||
-		receipt.SchemaVersion != acpCapabilitySchema || receipt.Status != "VERIFIED" ||
+		receipt.SchemaVersion != schema || receipt.Status != "VERIFIED" ||
 		receipt.RunID != run.RunID || receipt.AgentID != run.AgentID ||
 		receipt.AgentReleaseID != run.AgentReleaseID || receipt.SessionID != run.SessionID ||
 		receipt.CapabilityID != submission.Capability.ID ||
@@ -345,7 +367,10 @@ func (c *ACPCapabilityClient) observeCapabilityAccess(
 		!validACPAuthorityIdentifier(receipt.PolicyRevision) || ctx.Err() != nil {
 		return zero, ErrAuthorityUnavailable
 	}
-	return acpCapabilityObservation{ContractSHA256: receipt.ContractSHA256, PolicyRevision: receipt.PolicyRevision}, nil
+	if (review && !validACPAuthorityIdentifier(receipt.SubjectID)) || (!review && receipt.SubjectID != "") {
+		return zero, ErrAuthorityUnavailable
+	}
+	return acpCapabilityObservation{ContractSHA256: receipt.ContractSHA256, PolicyRevision: receipt.PolicyRevision, SubjectID: receipt.SubjectID}, nil
 }
 
 var _ CapabilityAuthority = (*ACPCapabilityClient)(nil)

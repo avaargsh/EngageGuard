@@ -10,11 +10,9 @@ import (
 	"github.com/avaargsh/EngageGuard/internal/action"
 )
 
-// These fields must be resolved by their owning current authorities. In
-// particular HumanSubjectID is NOT the original Runtime transport subject.
-// There is no production implementation or default for these fields here.
+// These residual fields must be resolved by their owning current authorities.
+// No production implementation or default for these fields exists here.
 type currentReviewBindings struct {
-	HumanSubjectID    string
 	ToolBindingDigest string
 	Audience          string
 }
@@ -40,7 +38,7 @@ func newOriginalIdentityReviewActionSource(reader *postgres.OriginalIdentityCand
 		return nil, ErrAuthorityUnavailable
 	}
 	// The error-only CapabilityAuthority contract cannot establish a
-	// contract digest or policy revision for review. Require the pinned ACP
+	// contract digest, policy revision or admission subject for review. Require the pinned ACP
 	// client, without changing the legacy admission verifier contract.
 	if client, ok := verifier.capability.(*ACPCapabilityClient); !ok || client == nil {
 		return nil, ErrAuthorityUnavailable
@@ -104,15 +102,17 @@ func (s *originalIdentityReviewActionSource) ResolveReviewAction(ctx context.Con
 	if err != nil {
 		return zero, ErrForbidden
 	}
-	first, err := s.verifier.verifySubmission(ctx, principal, submission)
+	first, err := s.verifier.verifySubmission(ctx, principal, submission, true)
 	if err != nil {
 		return zero, err
 	}
-	if !canonicalSHA256(first.Capability.ContractSHA256) || !validACPAuthorityIdentifier(first.Capability.PolicyRevision) {
+	if !canonicalSHA256(first.Capability.ContractSHA256) || !validACPAuthorityIdentifier(first.Capability.PolicyRevision) ||
+		!validACPAuthorityIdentifier(first.Capability.SubjectID) {
 		return zero, ErrAuthorityUnavailable
 	}
-	// Neither the reviewer nor the Runtime transport subject supplies the
-	// human subject or the other missing ActionRequest bindings.
+	// The ACP receipt supplies the original admission subject; the Runtime
+	// transport actor/workload remain distinct. Residual bindings do not
+	// get to supply or override any of these identities.
 	input := submission
 	input.Arguments = append([]byte(nil), submission.Arguments...)
 	bindings, err := s.resolve(ctx, principal, first, accepted.Operation, input)
@@ -125,7 +125,7 @@ func (s *originalIdentityReviewActionSource) ResolveReviewAction(ctx context.Con
 	resolved := action.ActionRequest{
 		SchemaVersion:     "action-request.v1",
 		TenantID:          principal.TenantID,
-		SubjectID:         bindings.HumanSubjectID,
+		SubjectID:         first.Capability.SubjectID,
 		ActorID:           principal.ActorID,
 		WorkloadID:        principal.WorkloadID,
 		AgentID:           first.Run.AgentID,
@@ -145,11 +145,11 @@ func (s *originalIdentityReviewActionSource) ResolveReviewAction(ctx context.Con
 	if _, err := action.ActionHash(resolved); err != nil {
 		return zero, ErrForbidden
 	}
-	last, err := s.verifier.verifySubmission(ctx, principal, submission)
+	last, err := s.verifier.verifySubmission(ctx, principal, submission, true)
 	if err != nil {
 		return zero, err
 	}
-	// Includes both independently validated ACP contract/policy observations.
+	// Includes both independently validated ACP contract/policy/subject observations.
 	if first != last {
 		return zero, ErrForbidden
 	}
