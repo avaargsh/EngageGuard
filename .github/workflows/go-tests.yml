@@ -144,6 +144,10 @@ jobs:
             grep -F "GUARD_ORIGINAL_IDENTITY_${marker}_CANDIDATE_PASS" "$RUNNER_TEMP/original-identity.log"
           done
           if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-identity.log"; then exit 1; fi
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^TestPermitIssuerAndClaimerRoleSeparation$/^original_identity_candidate_acl$' | tee "$RUNNER_TEMP/original-identity-permit-acl.log"
+          grep -F -- '--- PASS: TestPermitIssuerAndClaimerRoleSeparation/original_identity_candidate_acl (' "$RUNNER_TEMP/original-identity-permit-acl.log"
+          grep -F 'GUARD_ORIGINAL_IDENTITY_PERMIT_ACL_CANDIDATE_PASS' "$RUNNER_TEMP/original-identity-permit-acl.log"
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-identity-permit-acl.log"; then exit 1; fi
 
   local-demo:
     runs-on: ubuntu-24.04

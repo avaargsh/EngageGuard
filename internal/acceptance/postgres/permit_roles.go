@@ -218,6 +218,32 @@ func VerifyPermitRoleSeparation(
 			}
 		}
 	}
+	// The original identity ledger is a forward-only candidate. Preserve v19
+	// deployments without this relation, but never grant Permit roles access
+	// merely because the new ledger has been installed.
+	var originalIdentityPresent bool
+	err = conn.QueryRowContext(ctx, `
+		SELECT pg_catalog.to_regclass(pg_catalog.format('%I.guard_original_runtime_identities',$1::text)) IS NOT NULL
+	`, trustedSchema).Scan(&originalIdentityPresent)
+	if err != nil {
+		return unsafe("inspect original identity ledger", err)
+	}
+	if originalIdentityPresent {
+		for _, role := range []string{issuerRole, claimerRole} {
+			for _, privilege := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "TRIGGER"} {
+				probes = append(probes, probe{role, "guard_original_runtime_identities", "", privilege, false})
+			}
+			var references bool
+			err = conn.QueryRowContext(ctx, `
+				SELECT pg_catalog.has_any_column_privilege($1::name,
+				    pg_catalog.to_regclass(pg_catalog.format('%I.guard_original_runtime_identities',$2::text)),
+				    'REFERENCES')
+			`, role, trustedSchema).Scan(&references)
+			if err != nil || references {
+				return unsafe("Permit role references original identity ledger", err)
+			}
+		}
+	}
 	// Resolve every relation by explicit schema qualification. This bypasses
 	// pg_temp name precedence and ensures privileges are checked on the
 	// operator-pinned permanent Guard objects, not session-local lookalikes.
