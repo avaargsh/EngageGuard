@@ -73,5 +73,5 @@ func verifyOriginalIdentityCandidateCatalog(ctx context.Context, tx *sql.Tx) err
 			return fmt.Errorf("%w: original identity binding %s: %v", ErrSchemaDrift, constraint.name, err)
 		}
 	}
-	return nil
+	return verifyOriginalIdentityCandidateColumns(ctx, tx)
 }

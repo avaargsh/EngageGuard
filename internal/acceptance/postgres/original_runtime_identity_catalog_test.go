@@ -35,6 +35,11 @@ func TestOriginalIdentityCatalogDriftCandidate(t *testing.T) {
 		damage  string
 		restore string
 	}{
+		{"actor_nullable", "ALTER TABLE guard_original_runtime_identities ALTER COLUMN actor_id DROP NOT NULL", "ALTER TABLE guard_original_runtime_identities ALTER COLUMN actor_id SET NOT NULL"},
+		{"actor_type", "ALTER TABLE guard_original_runtime_identities ALTER COLUMN actor_id TYPE varchar(128)", "ALTER TABLE guard_original_runtime_identities ALTER COLUMN actor_id TYPE text"},
+		{"service_check_weakened", "ALTER TABLE guard_original_runtime_identities DROP CONSTRAINT guard_original_runtime_identities_service_id_check, ADD CONSTRAINT guard_original_runtime_identities_service_id_check CHECK (true)", "ALTER TABLE guard_original_runtime_identities DROP CONSTRAINT guard_original_runtime_identities_service_id_check, ADD CONSTRAINT guard_original_runtime_identities_service_id_check CHECK (service_id = 'agent-runtime')"},
+		{"root_check_missing", "ALTER TABLE guard_original_runtime_identities DROP CONSTRAINT guard_original_runtime_identities_trust_root_sha256_check", "ALTER TABLE guard_original_runtime_identities ADD CONSTRAINT guard_original_runtime_identities_trust_root_sha256_check CHECK (trust_root_sha256 ~ '^[0-9a-f]{64}$')"},
+		{"unexpected_column", "ALTER TABLE guard_original_runtime_identities ADD COLUMN unexpected text", "ALTER TABLE guard_original_runtime_identities DROP COLUMN unexpected"},
 		{"row_disabled", "ALTER TABLE guard_original_runtime_identities DISABLE TRIGGER guard_original_identity_immutable_row", "ALTER TABLE guard_original_runtime_identities ENABLE ALWAYS TRIGGER guard_original_identity_immutable_row"},
 		{"truncate_origin_only", "ALTER TABLE guard_original_runtime_identities ENABLE TRIGGER guard_original_identity_immutable_truncate", "ALTER TABLE guard_original_runtime_identities ENABLE ALWAYS TRIGGER guard_original_identity_immutable_truncate"},
 		{"snapshot_fk_missing", "ALTER TABLE guard_original_runtime_identities DROP CONSTRAINT guard_original_identity_snapshot_fk", "ALTER TABLE guard_original_runtime_identities ADD CONSTRAINT guard_original_identity_snapshot_fk FOREIGN KEY (tenant_id,operation_id) REFERENCES guard_accepted_submission_snapshots(tenant_id,operation_id)"},
@@ -63,5 +68,5 @@ func TestOriginalIdentityCatalogDriftCandidate(t *testing.T) {
 	if operations != 1 || identities != 1 {
 		t.Fatalf("drift created records: %d %d", operations, identities)
 	}
-	t.Log("GUARD_ORIGINAL_IDENTITY_CATALOG_CANDIDATE_PASS trigger=denied fk=denied shared_function=denied restored=true production=false")
+	t.Log("GUARD_ORIGINAL_IDENTITY_CATALOG_CANDIDATE_PASS trigger=denied fk=denied shared_function=denied columns=denied check=denied restored=true production=false")
 }
