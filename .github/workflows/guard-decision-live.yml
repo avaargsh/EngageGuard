@@ -194,9 +194,11 @@ jobs:
           review = re.findall(r'GUARD_ORIGINAL_REVIEW_SOURCE_CANDIDATE_PASS phase=(verified|revoked) run=([0-9a-f-]{36}) operation=([0-9a-f-]{36}) ', raw)
           assert len(review) == 2 and {phase for phase, _, _ in review} == {"verified", "revoked"}, review
           assert {run for _, run, _ in review} == runs and {op for _, _, op in review} == operations, review
-          assert "identity=attested authority=live remaining_bindings=fixture evidence=verified mismatches=denied production=false" in raw
+          assert "identity=attested authority=live acp_contract_policy=live remaining_bindings=fixture evidence=verified mismatches=denied wrong_policy=denied production=false" in raw
           assert "resolution=denied historical_read=preserved remaining_bindings=not_called production=false" in raw
-          print("GUARD_ORIGINAL_REVIEW_SOURCE_SAME_OPERATION_GATE_PASS run=" + next(iter(runs)) + " operation=" + next(iter(operations)) + " remaining_bindings=fixture production=false")
+          drift = re.findall(r'GUARD_REVIEW_ACP_DRIFT_CANDIDATE_PASS field=(contract|policy) fixture=mtls reads=2 denied=true restored=true production=false', raw)
+          assert len(drift) == 2 and set(drift) == {"contract", "policy"}, drift
+          print("GUARD_ORIGINAL_REVIEW_SOURCE_SAME_OPERATION_GATE_PASS run=" + next(iter(runs)) + " operation=" + next(iter(operations)) + " acp_contract_policy=live drift=fixture remaining_bindings=fixture production=false")
           PY
 
   reviewer-authority:

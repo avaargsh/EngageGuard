@@ -173,6 +173,10 @@ func TestACPCapabilityClientBindsFreshReadOnlySourceAndRejectsEscalation(t *test
 	if err := client.VerifyCapabilityAccess(context.Background(), principal, run, submission); err != nil {
 		t.Fatalf("fresh source-pinned ACP capability was denied: %v", err)
 	}
+	observation, err := client.observeCapabilityAccess(context.Background(), principal, run, submission)
+	if err != nil || observation.ContractSHA256 != receipt.ContractSHA256 || observation.PolicyRevision != receipt.PolicyRevision {
+		t.Fatalf("validated ACP observation not preserved: %+v %v", observation, err)
+	}
 	initialCalls := calls.Load()
 
 	mutating := submission
@@ -216,8 +220,9 @@ func TestACPCapabilityClientBindsFreshReadOnlySourceAndRejectsEscalation(t *test
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wire.Store(tc.body)
-			if err := client.VerifyCapabilityAccess(context.Background(), principal, run, submission); !errors.Is(err, ErrAuthorityUnavailable) {
-				t.Fatalf("malformed ACP capability receipt accepted: %v", err)
+			got, err := client.observeCapabilityAccess(context.Background(), principal, run, submission)
+			if !errors.Is(err, ErrAuthorityUnavailable) || got != (acpCapabilityObservation{}) {
+				t.Fatalf("malformed ACP capability receipt produced evidence: %+v %v", got, err)
 			}
 		})
 	}
@@ -227,8 +232,9 @@ func TestACPCapabilityClientBindsFreshReadOnlySourceAndRejectsEscalation(t *test
 		t.Fatalf("live ACP denial was not preserved: %v", err)
 	}
 	status.Store(http.StatusServiceUnavailable)
-	if err := client.VerifyCapabilityAccess(context.Background(), principal, run, submission); !errors.Is(err, ErrAuthorityUnavailable) {
-		t.Fatalf("ACP outage reused a previous positive receipt: %v", err)
+	got, err := client.observeCapabilityAccess(context.Background(), principal, run, submission)
+	if !errors.Is(err, ErrAuthorityUnavailable) || got != (acpCapabilityObservation{}) {
+		t.Fatalf("ACP outage reused a previous positive receipt: %+v %v", got, err)
 	}
 	status.Store(http.StatusOK)
 

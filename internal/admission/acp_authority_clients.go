@@ -267,11 +267,26 @@ func (c *ACPCapabilityClient) CloseIdleConnections() {
 	}
 }
 
+// acpCapabilityObservation is the validated, point-in-time projection of the
+// exact ACP receipt. It is not a grant or permission to execute.
+type acpCapabilityObservation struct {
+	ContractSHA256 string
+	PolicyRevision string
+}
+
 func (c *ACPCapabilityClient) VerifyCapabilityAccess(
 	ctx context.Context, principal Principal, run RunSafetySnapshot, submission action.ActionSubmission,
 ) error {
+	_, err := c.observeCapabilityAccess(ctx, principal, run, submission)
+	return err
+}
+
+func (c *ACPCapabilityClient) observeCapabilityAccess(
+	ctx context.Context, principal Principal, run RunSafetySnapshot, submission action.ActionSubmission,
+) (acpCapabilityObservation, error) {
+	var zero acpCapabilityObservation
 	if c == nil || c.base == nil || c.base.http == nil || ctx == nil {
-		return ErrAuthorityUnavailable
+		return zero, ErrAuthorityUnavailable
 	}
 	if principal.ServiceID != "agent-runtime" ||
 		!validIdentity(principal.TenantID) || principal.TenantID != c.base.tenant ||
@@ -284,7 +299,7 @@ func (c *ACPCapabilityClient) VerifyCapabilityAccess(
 		!validACPAuthorityIdentifier(run.AgentID) ||
 		!validACPAuthorityIdentifier(run.AgentReleaseID) ||
 		!validACPAuthorityIdentifier(run.SessionID) || submission.Validate() != nil {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 	// This client is intentionally limited to the one reviewed read-only
 	// SRE capability. A namespace prefix or a caller-provided effect label
@@ -292,7 +307,7 @@ func (c *ACPCapabilityClient) VerifyCapabilityAccess(
 	if submission.Capability.ID != acpReadOnlyCapabilityID ||
 		submission.Capability.Version != acpReadOnlyCapabilityVersion ||
 		!bytes.Equal(submission.Arguments, []byte("{}")) {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 
 	payload := acpCapabilityRequest{
@@ -305,18 +320,18 @@ func (c *ACPCapabilityClient) VerifyCapabilityAccess(
 	}
 	response, err := c.base.postJSON(ctx, acpCapabilityPath, payload)
 	if err != nil {
-		return ErrAuthorityUnavailable
+		return zero, ErrAuthorityUnavailable
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusForbidden {
-		return ErrForbidden
+		return zero, ErrForbidden
 	}
 	if response.StatusCode != http.StatusOK {
-		return ErrAuthorityUnavailable
+		return zero, ErrAuthorityUnavailable
 	}
 	raw, err := readACPReceipt(response)
 	if err != nil {
-		return err
+		return zero, err
 	}
 	var receipt acpCapabilityReceipt
 	if decodeCanonicalACPReceipt(raw, &receipt) != nil ||
@@ -328,9 +343,9 @@ func (c *ACPCapabilityClient) VerifyCapabilityAccess(
 		receipt.ResourceRef != submission.ResourceRef ||
 		!canonicalSHA256(receipt.ContractSHA256) ||
 		!validACPAuthorityIdentifier(receipt.PolicyRevision) || ctx.Err() != nil {
-		return ErrAuthorityUnavailable
+		return zero, ErrAuthorityUnavailable
 	}
-	return nil
+	return acpCapabilityObservation{ContractSHA256: receipt.ContractSHA256, PolicyRevision: receipt.PolicyRevision}, nil
 }
 
 var _ CapabilityAuthority = (*ACPCapabilityClient)(nil)

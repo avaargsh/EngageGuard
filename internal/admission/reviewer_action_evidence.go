@@ -239,7 +239,8 @@ func (r *ReviewerActionEvidenceResolver) resolveAction(ctx context.Context, sour
 		resolved.RunID != submission.RunID || resolved.DecisionID != submission.DecisionID ||
 		resolved.PlanID != submission.PlanID || resolved.PlanHash != submission.PlanHash ||
 		resolved.StepID != submission.StepID || resolved.Capability.ID != submission.Capability.ID ||
-		resolved.Capability.Version != submission.Capability.Version || resolved.ResourceRef != submission.ResourceRef {
+		resolved.Capability.Version != submission.Capability.Version || resolved.ResourceRef != submission.ResourceRef ||
+		resolved.PolicyVersion != intent.PolicyRevision {
 		return zero, ErrReviewerActionEvidenceDenied
 	}
 	hash, err := action.ActionHash(resolved)

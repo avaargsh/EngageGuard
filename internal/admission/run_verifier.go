@@ -116,8 +116,9 @@ func (v *ComposedRunVerifier) VerifySubmission(
 // checks succeed. Internal review resolution can use these observed selectors
 // instead of inventing its own Run/Attempt/Turn binding.
 type verifiedRunAuthority struct {
-	Run       RunSafetySnapshot
-	Execution RuntimeExecutionAuthoritySnapshot
+	Run        RunSafetySnapshot
+	Execution  RuntimeExecutionAuthoritySnapshot
+	Capability acpCapabilityObservation
 }
 
 func (v *ComposedRunVerifier) verifySubmission(
@@ -196,7 +197,15 @@ func (v *ComposedRunVerifier) verifySubmission(
 
 	// ACP policy is checked only after the canonical Runtime Attempt/Turn
 	// pair is established. It is not allowed to supply or change that pair.
-	if err := v.capability.VerifyCapabilityAccess(ctx, principal, snapshot, submission); err != nil {
+	var capability acpCapabilityObservation
+	if client, ok := v.capability.(*ACPCapabilityClient); ok {
+		capability, err = client.observeCapabilityAccess(ctx, principal, snapshot, submission)
+	} else {
+		// An error-only capability verifier is sufficient for admission, not
+		// for reconstructing an ActionRequest with authoritative ACP fields.
+		err = v.capability.VerifyCapabilityAccess(ctx, principal, snapshot, submission)
+	}
+	if err != nil {
 		return zero, verifyAuthorityFailure("ACP capability/policy", err)
 	}
 
@@ -225,7 +234,7 @@ func (v *ComposedRunVerifier) verifySubmission(
 	if err := ctx.Err(); err != nil {
 		return zero, fmt.Errorf("%w: postflight context canceled: %w", ErrAuthorityUnavailable, err)
 	}
-	return verifiedRunAuthority{Run: snapshot, Execution: execution}, nil
+	return verifiedRunAuthority{Run: snapshot, Execution: execution, Capability: capability}, nil
 }
 
 func verifyAuthorityFailure(phase string, err error) error {

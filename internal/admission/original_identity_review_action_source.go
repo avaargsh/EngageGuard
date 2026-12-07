@@ -15,9 +15,7 @@ import (
 // There is no production implementation or default for these fields here.
 type currentReviewBindings struct {
 	HumanSubjectID    string
-	ContractSHA256    string
 	ToolBindingDigest string
-	PolicyVersion     string
 	Audience          string
 }
 
@@ -39,6 +37,12 @@ var _ ReviewActionSource = (*originalIdentityReviewActionSource)(nil)
 
 func newOriginalIdentityReviewActionSource(reader *postgres.OriginalIdentityCandidateReader, bindings *SPIFFEMTLSResolver, verifier *ComposedRunVerifier, resolve resolveCurrentReviewBindings) (*originalIdentityReviewActionSource, error) {
 	if reader == nil || bindings == nil || len(bindings.trustedRootPins) == 0 || verifier == nil || resolve == nil {
+		return nil, ErrAuthorityUnavailable
+	}
+	// The error-only CapabilityAuthority contract cannot establish a
+	// contract digest or policy revision for review. Require the pinned ACP
+	// client, without changing the legacy admission verifier contract.
+	if client, ok := verifier.capability.(*ACPCapabilityClient); !ok || client == nil {
 		return nil, ErrAuthorityUnavailable
 	}
 	return &originalIdentityReviewActionSource{reader: reader, bindings: bindings, verifier: verifier, resolve: resolve}, nil
@@ -104,6 +108,9 @@ func (s *originalIdentityReviewActionSource) ResolveReviewAction(ctx context.Con
 	if err != nil {
 		return zero, err
 	}
+	if !canonicalSHA256(first.Capability.ContractSHA256) || !validACPAuthorityIdentifier(first.Capability.PolicyRevision) {
+		return zero, ErrAuthorityUnavailable
+	}
 	// Neither the reviewer nor the Runtime transport subject supplies the
 	// human subject or the other missing ActionRequest bindings.
 	input := submission
@@ -128,11 +135,11 @@ func (s *originalIdentityReviewActionSource) ResolveReviewAction(ctx context.Con
 		PlanHash:          submission.PlanHash,
 		StepID:            submission.StepID,
 		OperationID:       accepted.Operation.OperationID,
-		Capability:        action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: bindings.ContractSHA256},
+		Capability:        action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: first.Capability.ContractSHA256},
 		ResourceRef:       submission.ResourceRef,
 		Arguments:         submission.Arguments,
 		ToolBindingDigest: bindings.ToolBindingDigest,
-		PolicyVersion:     bindings.PolicyVersion,
+		PolicyVersion:     first.Capability.PolicyRevision,
 		Audience:          bindings.Audience,
 	}
 	if _, err := action.ActionHash(resolved); err != nil {
@@ -142,6 +149,7 @@ func (s *originalIdentityReviewActionSource) ResolveReviewAction(ctx context.Con
 	if err != nil {
 		return zero, err
 	}
+	// Includes both independently validated ACP contract/policy observations.
 	if first != last {
 		return zero, ErrForbidden
 	}
