@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,6 +213,41 @@ func TestPermitIssuerAndClaimerRoleSeparation(t *testing.T) {
 			}
 		})
 	}
+	t.Run("original_identity_candidate_acl", func(t *testing.T) {
+		for _, stmt := range strings.Split(originalRuntimeIdentityCandidateDDL, "\n-- statement break\n") {
+			if strings.TrimSpace(stmt) != "" {
+				if _, err := db.ExecContext(ctx, stmt); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := VerifyPermitRoleSeparation(ctx, db, schema, issuer, claimer); err != nil {
+			t.Fatalf("candidate relation without grants changed Permit baseline: %v", err)
+		}
+		for _, tc := range []struct {
+			grant, revoke string
+		}{
+			{"GRANT SELECT ON guard_original_runtime_identities TO " + issuer, "REVOKE SELECT ON guard_original_runtime_identities FROM " + issuer},
+			{"GRANT INSERT (actor_id) ON guard_original_runtime_identities TO " + issuer, "REVOKE INSERT (actor_id) ON guard_original_runtime_identities FROM " + issuer},
+			{"GRANT UPDATE (actor_id) ON guard_original_runtime_identities TO " + claimer, "REVOKE UPDATE (actor_id) ON guard_original_runtime_identities FROM " + claimer},
+			{"GRANT DELETE, TRUNCATE ON guard_original_runtime_identities TO " + claimer, "REVOKE DELETE, TRUNCATE ON guard_original_runtime_identities FROM " + claimer},
+		} {
+			if _, err := db.ExecContext(ctx, tc.grant); err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifyPermitRoleSeparation(ctx, db, schema, issuer, claimer); !errors.Is(err, ErrPermitRoleUnsafe) {
+				t.Fatalf("Permit identity grant accepted: %s: %v", tc.grant, err)
+			}
+			if _, err := db.ExecContext(ctx, tc.revoke); err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifyPermitRoleSeparation(ctx, db, schema, issuer, claimer); err != nil {
+				t.Fatalf("restored Permit roles rejected: %v", err)
+			}
+		}
+		t.Log("GUARD_ORIGINAL_IDENTITY_PERMIT_ACL_CANDIDATE_PASS issuer=denied claimer=denied restored=true production=false")
+	})
+
 }
 
 // TestPermitRoleSeparationDoesNotTrustTemporaryRelationShadow reproduces a
