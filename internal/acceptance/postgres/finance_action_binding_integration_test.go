@@ -2,8 +2,13 @@ package postgres
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -40,6 +45,19 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 		}
 		return raw
 	}
+	type financeCheck struct {
+		financeScope
+		Tenant  string
+		RunID   string
+		Subject string
+	}
+	type financeBootstrap struct {
+		financeCheck
+		CA                []byte
+		ServerCertificate []byte
+		ServerKey         []byte
+	}
+	var bootstrap financeBootstrap
 	scope := financeScope{"finance-project", "d84c105f-d2e8-48a0-ae59-681b5308e1ef", "finance-attempt", "sha256:" + strings.Repeat("c", 64), "finance-runtime-operation", "sha256:" + strings.Repeat("e", 64), "analytics_ro"}
 	const capability, version, resource = "finance.query.read", "1.0.0", "finance-semantic"
 	tenant, runID, subject := "tenant-a", "finance-run", "finance-analyst"
@@ -47,16 +65,10 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 	dec := json.NewDecoder(os.Stdin)
 	enc := json.NewEncoder(os.Stdout)
 	if bridge {
-		var input struct {
-			financeScope
-			Tenant  string
-			RunID   string
-			Subject string
-		}
-		if err := dec.Decode(&input); err != nil {
+		if err := dec.Decode(&bootstrap); err != nil {
 			t.Fatal(err)
 		}
-		scope, tenant, runID, subject = input.financeScope, input.Tenant, input.RunID, input.Subject
+		scope, tenant, runID, subject = bootstrap.financeScope, bootstrap.Tenant, bootstrap.RunID, bootstrap.Subject
 		if tenant == "" || runID == "" || subject == "" || scope.Project == "" || scope.TemporalExecution == "" ||
 			scope.RuntimeAttempt == "" || scope.RuntimeOperation == "" || scope.SQLDigest == "" || scope.PlanDigest == "" || scope.Role == "" {
 			t.Fatal("incomplete finance acceptance binding")
@@ -160,9 +172,10 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preEffect := func(req action.ActionRequest) error {
-		return strict.InspectResolvedPreEffectAuthority(ctx, permit.PermitID, intent.AttemptID, req, live)
+	preEffectAt := func(checkCtx context.Context, req action.ActionRequest) error {
+		return strict.InspectResolvedPreEffectAuthority(checkCtx, permit.PermitID, intent.AttemptID, req, live)
 	}
+	preEffect := func(req action.ActionRequest) error { return preEffectAt(ctx, req) }
 	if err := preEffect(resolved); err != nil {
 		t.Fatalf("exact live context: %v", err)
 	}
@@ -176,30 +189,85 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 		}
 	}
 	if bridge {
+		ca, err := x509.ParseCertificate(bootstrap.CA)
+		if err != nil || !ca.IsCA {
+			t.Fatal("invalid acceptance CA")
+		}
+		key, err := x509.ParsePKCS8PrivateKey(bootstrap.ServerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := x509.NewCertPool()
+		roots.AddCert(ca)
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		server := &http.Server{
+			ReadHeaderTimeout: time.Second, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second,
+			TLSConfig: &tls.Config{
+				MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
+				ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots,
+				Certificates: []tls.Certificate{{Certificate: [][]byte{bootstrap.ServerCertificate}, PrivateKey: key}},
+				VerifyConnection: func(state tls.ConnectionState) error {
+					if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 {
+						return errors.New("acceptance client certificate required")
+					}
+					leaf := state.PeerCertificates[0]
+					if leaf.IsCA || len(leaf.URIs) != 1 || leaf.URIs[0].String() != "spiffe://finance.test/ns/data-agent/sa/permit-issuer" {
+						return errors.New("wrong acceptance client identity")
+					}
+					return nil
+				},
+			},
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/acceptance/finance/current" || r.URL.RawQuery != "" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				input := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10))
+				input.DisallowUnknownFields()
+				var requested financeCheck
+				if err := input.Decode(&requested); err != nil || input.Decode(new(any)) != io.EOF {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if requested.Tenant != tenant || requested.RunID != runID || requested.Subject != subject {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				// Keep Guard's own operation ID; the request carries Runtime's
+				// operation and is compared to the immutable reviewed arguments.
+				req := resolved
+				req.Arguments, _ = json.Marshal(requested.financeScope)
+				switch err := preEffectAt(r.Context(), req); {
+				case err == nil:
+					w.WriteHeader(http.StatusNoContent)
+				case errors.Is(err, ErrPreEffectBlocked):
+					w.WriteHeader(http.StatusForbidden)
+				default:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}),
+		}
+		served := make(chan error, 1)
+		go func() { served <- server.ServeTLS(listener, "", "") }()
+		defer func() {
+			_ = server.Close()
+			if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("acceptance HTTPS server: %v", err)
+			}
+		}()
+		if err := enc.Encode("https://" + listener.Addr().String()); err != nil {
+			t.Fatal(err)
+		}
 		for {
 			var command string
 			if err := dec.Decode(&command); err != nil {
 				t.Fatal(err)
 			}
 			switch command {
-			case "current":
-				var runtimeOperation string
-				if err := dec.Decode(&runtimeOperation); err != nil {
-					t.Fatal(err)
-				}
-				// Keep the Guard operation from its own accepted record;
-				// match the requested Runtime operation against the claimed scope.
-				requestScope := scope
-				requestScope.RuntimeOperation = runtimeOperation
-				req := resolved
-				req.Arguments = encode(requestScope)
-				err := preEffect(req)
-				if err != nil && !errors.Is(err, ErrPreEffectBlocked) {
-					t.Fatal(err)
-				}
-				if err := enc.Encode(err == nil); err != nil {
-					t.Fatal(err)
-				}
 			case "revoke":
 				revoke()
 				if err := enc.Encode(true); err != nil {
