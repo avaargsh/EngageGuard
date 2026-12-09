@@ -28,6 +28,8 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 		TemporalExecution string `json:"temporal_execution_id"`
 		RuntimeAttempt    string `json:"runtime_attempt_id"`
 		SQLDigest         string `json:"sql_digest"`
+		RuntimeOperation  string `json:"runtime_operation_id"`
+		PlanDigest        string `json:"plan_digest"`
 		Role              string `json:"execution_role"`
 	}
 	encode := func(v any) []byte {
@@ -38,10 +40,30 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 		}
 		return raw
 	}
-	scope := financeScope{"finance-project", "d84c105f-d2e8-48a0-ae59-681b5308e1ef", "finance-attempt", "sha256:" + strings.Repeat("c", 64), "analytics_ro"}
-	const tenant, capability, version, resource = "tenant-a", "finance.query.read", "1.0.0", "finance-semantic"
+	scope := financeScope{"finance-project", "d84c105f-d2e8-48a0-ae59-681b5308e1ef", "finance-attempt", "sha256:" + strings.Repeat("c", 64), "finance-runtime-operation", "sha256:" + strings.Repeat("e", 64), "analytics_ro"}
+	const capability, version, resource = "finance.query.read", "1.0.0", "finance-semantic"
+	tenant, runID, subject := "tenant-a", "finance-run", "finance-analyst"
+	bridge := os.Getenv("GUARD_FINANCE_ACCEPTANCE_PIPE") == "1"
+	dec := json.NewDecoder(os.Stdin)
+	enc := json.NewEncoder(os.Stdout)
+	if bridge {
+		var input struct {
+			financeScope
+			Tenant  string
+			RunID   string
+			Subject string
+		}
+		if err := dec.Decode(&input); err != nil {
+			t.Fatal(err)
+		}
+		scope, tenant, runID, subject = input.financeScope, input.Tenant, input.RunID, input.Subject
+		if tenant == "" || runID == "" || subject == "" || scope.Project == "" || scope.TemporalExecution == "" ||
+			scope.RuntimeAttempt == "" || scope.RuntimeOperation == "" || scope.SQLDigest == "" || scope.PlanDigest == "" || scope.Role == "" {
+			t.Fatal("incomplete finance acceptance binding")
+		}
+	}
 	submission := action.ActionSubmission{
-		SchemaVersion: "action-submission.v1", RunID: "finance-run", DecisionID: "finance-decision",
+		SchemaVersion: "action-submission.v1", RunID: runID, DecisionID: "finance-decision",
 		PlanID: "finance-plan", PlanHash: strings.Repeat("f", 64), StepID: "finance-step",
 		ResourceRef: resource, Arguments: encode(scope),
 	}
@@ -51,7 +73,7 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 		t.Fatalf("accept: created=%t err=%v", created, err)
 	}
 	resolved := action.ActionRequest{
-		SchemaVersion: "action-request.v1", TenantID: tenant, SubjectID: "finance-analyst", ActorID: "finance-actor",
+		SchemaVersion: "action-request.v1", TenantID: tenant, SubjectID: subject, ActorID: "finance-actor",
 		WorkloadID: "finance-worker", AgentID: "finance-agent", RunID: submission.RunID, DecisionID: submission.DecisionID,
 		PlanID: submission.PlanID, PlanHash: submission.PlanHash, StepID: submission.StepID, OperationID: op.OperationID,
 		Capability:  action.ActionCapabilityRef{ID: capability, Version: version, ContractSHA256: strings.Repeat("a", 64)},
@@ -141,6 +163,42 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 	if err := preEffect(resolved); err != nil {
 		t.Fatalf("exact live context: %v", err)
 	}
+	revoke := func() {
+		// Keep the captured positive authority and previously claimed Permit.
+		// The strict read must use live PostgreSQL approval, not this stale value.
+		if _, err := writer.Ledger().Revoke(ctx, approval.Revocation{
+			ID: "finance-revocation", ApprovalID: reviewID, Binding: binding, Actor: "finance-reviewer",
+		}, approved.Revision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if bridge {
+		for {
+			var command string
+			if err := dec.Decode(&command); err != nil {
+				t.Fatal(err)
+			}
+			switch command {
+			case "current":
+				err := preEffect(resolved)
+				if err != nil && !errors.Is(err, ErrPreEffectBlocked) {
+					t.Fatal(err)
+				}
+				if err := enc.Encode(err == nil); err != nil {
+					t.Fatal(err)
+				}
+			case "revoke":
+				revoke()
+				if err := enc.Encode(true); err != nil {
+					t.Fatal(err)
+				}
+			case "done":
+				return
+			default:
+				t.Fatal("invalid acceptance pipe command")
+			}
+		}
+	}
 	for name, change := range map[string]func(*financeScope){
 		"sql_digest":         func(s *financeScope) { s.SQLDigest = "sha256:" + strings.Repeat("d", 64) },
 		"temporal_execution": func(s *financeScope) { s.TemporalExecution = "a14c105f-d2e8-48a0-ae59-681b5308e1ef" },
@@ -163,13 +221,7 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 			}
 		})
 	}
-	// Keep the captured positive authority and previously claimed Permit.
-	// The strict read must use live PostgreSQL approval, not this stale value.
-	if _, err := writer.Ledger().Revoke(ctx, approval.Revocation{
-		ID: "finance-revocation", ApprovalID: reviewID, Binding: binding, Actor: "finance-reviewer",
-	}, approved.Revision); err != nil {
-		t.Fatal(err)
-	}
+	revoke()
 	requireIssueDenied(t, resolved)
 	if err := preEffect(resolved); !errors.Is(err, ErrPreEffectBlocked) {
 		t.Fatalf("revoked approval passed pre-effect: %v", err)
