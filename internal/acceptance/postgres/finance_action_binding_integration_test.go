@@ -72,6 +72,9 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("accept: created=%t err=%v", created, err)
 	}
+	if op.OperationID == scope.RuntimeOperation {
+		t.Fatal("Guard and Runtime must retain separate operation identities")
+	}
 	resolved := action.ActionRequest{
 		SchemaVersion: "action-request.v1", TenantID: tenant, SubjectID: subject, ActorID: "finance-actor",
 		WorkloadID: "finance-worker", AgentID: "finance-agent", RunID: submission.RunID, DecisionID: submission.DecisionID,
@@ -180,7 +183,17 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 			}
 			switch command {
 			case "current":
-				err := preEffect(resolved)
+				var runtimeOperation string
+				if err := dec.Decode(&runtimeOperation); err != nil {
+					t.Fatal(err)
+				}
+				// Keep the Guard operation from its own accepted record;
+				// match the requested Runtime operation against the claimed scope.
+				requestScope := scope
+				requestScope.RuntimeOperation = runtimeOperation
+				req := resolved
+				req.Arguments = encode(requestScope)
+				err := preEffect(req)
 				if err != nil && !errors.Is(err, ErrPreEffectBlocked) {
 					t.Fatal(err)
 				}
@@ -203,6 +216,7 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 		"sql_digest":         func(s *financeScope) { s.SQLDigest = "sha256:" + strings.Repeat("d", 64) },
 		"temporal_execution": func(s *financeScope) { s.TemporalExecution = "a14c105f-d2e8-48a0-ae59-681b5308e1ef" },
 		"runtime_attempt":    func(s *financeScope) { s.RuntimeAttempt = "other-attempt" },
+		"runtime_operation":  func(s *financeScope) { s.RuntimeOperation = "another-runtime-operation" },
 		"project":            func(s *financeScope) { s.Project = "other-project" },
 		"execution_role":     func(s *financeScope) { s.Role = "other_readonly" },
 	} {
