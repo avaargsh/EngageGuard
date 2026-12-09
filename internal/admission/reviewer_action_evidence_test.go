@@ -51,7 +51,7 @@ func reviewerActionEvidenceFixture(t *testing.T) (ReviewerActionEvidenceRequest,
 		PlanHash: submission.PlanHash, StepID: submission.StepID, OperationID: operationID,
 		Capability:  action.ActionCapabilityRef{ID: submission.Capability.ID, Version: submission.Capability.Version, ContractSHA256: strings.Repeat("b", 64)},
 		ResourceRef: submission.ResourceRef, Arguments: submission.Arguments,
-		ToolBindingDigest: strings.Repeat("c", 64), PolicyVersion: "policy-v1", Audience: "executor",
+		ToolBindingDigest: strings.Repeat("c", 64), PolicyVersion: "policy-1", Audience: "executor",
 	}
 	hash, err := action.ActionHash(resolved)
 	if err != nil {
@@ -65,7 +65,7 @@ func reviewerActionEvidenceFixture(t *testing.T) (ReviewerActionEvidenceRequest,
 		Intent: ReviewerActionEvidenceIntent{
 			TenantID: "tenant-a", ProjectID: "project-a", PrincipalID: "recipient-1", ClientID: "client-a",
 			OperationID: operationID, ActionHash: hash, Permission: "approval.decide",
-			PolicyRevision: "policy-v1", Command: "issue",
+			PolicyRevision: "policy-1", Command: "issue",
 			ExpiresAt: time.Now().UTC().Truncate(time.Microsecond).Add(5 * time.Minute),
 		},
 	}
@@ -108,6 +108,9 @@ func TestReviewerActionEvidenceResolverRejectsUnboundOrStaleEvidence(t *testing.
 		}, ErrReviewerActionEvidenceDenied},
 		{"wrong action hash", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) {
 			q.Intent.ActionHash = strings.Repeat("e", 64)
+		}, ErrReviewerActionEvidenceDenied},
+		{"wrong policy with correct hash", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) {
+			q.Intent.PolicyRevision = "different-policy"
 		}, ErrReviewerActionEvidenceDenied},
 		{"wrong operation", func(q *ReviewerActionEvidenceRequest, _ *reviewAcceptedStub, _ *reviewResolvedStub) {
 			q.Intent.OperationID = "33333333-3333-4333-8333-333333333333"

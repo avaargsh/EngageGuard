@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply only exact pinned test-driver wiring in ephemeral CI checkouts."""
+"""Apply only pinned interop test-driver and candidate listener wiring; authority implementations come from owner commits."""
 import hashlib
 import pathlib
 import sys
@@ -28,20 +28,26 @@ def patch(repo, path, expected, replacements):
 
 prefix = "DECISION_LIVE_GUARD_COMPOSED_"
 names = ["EXECUTION_ORIGIN", "EXECUTION_PEER", "EXECUTION_ROOTS", "EXECUTION_CERT",
-         "EXECUTION_KEY", "SUBJECT", "ACTOR", "WORKLOAD"]
+         "EXECUTION_KEY", "SUBJECT", "ACTOR", "WORKLOAD", "BOUND_CONFIG",
+         "EXPECTED_ACP_SUBJECT", "EXPECTED_ACP_ACTOR"]
 marker = "GUARD_LIVE_FOUR_AUTHORITY_CANDIDATE_PASS phase="
 
 acp_path = "internal/runtimeinspect/cross_service_process_test.go"
 anchor = '\t\t\t\t"DECISION_LIVE_GUARD_COMPOSED_RUNTIME_KEY="+guardSafetyKeyFile)\n'
-patch("acp", acp_path, "73fb2deecf8160f24dfbebec0f46913d1959791f", [
+patch("acp", acp_path, "efb4a042c021b4669dfe6e8463745168320f1090", [
     ('\t\treadAuthority, liveEnv := newLiveExecutionAuthorityReader', '\t\tvar executionReaderRole string\n\t\treadAuthority, liveEnv := newLiveExecutionAuthorityReader'),
     (anchor, anchor + '\t\t\texecutionEnv, role := startGuardExecutionAuthorityCandidate(t, ctx, runtimeDSN, dir, intent.TenantID)\n'
      '\t\t\texecutionReaderRole = role\n'
      '\t\t\tliveEnv = append(liveEnv, executionEnv...)\n'
      '\t\t\tliveEnv = append(liveEnv,\n'
-     '\t\t\t\t"DECISION_LIVE_GUARD_COMPOSED_SUBJECT="+intent.PrincipalSnapshot.SubjectID,\n'
-     '\t\t\t\t"DECISION_LIVE_GUARD_COMPOSED_ACTOR="+intent.PrincipalSnapshot.ActorID,\n'
-     '\t\t\t\t"DECISION_LIVE_GUARD_COMPOSED_WORKLOAD=runtime-guard-test")\n'),
+     '\t\t\t\t"DECISION_LIVE_GUARD_COMPOSED_SUBJECT=runtime-guard-transport-subject",\n'
+     '\t\t\t\t"DECISION_LIVE_GUARD_COMPOSED_ACTOR=runtime-guard-transport-actor",\n'
+     '\t\t\t\t"DECISION_LIVE_GUARD_COMPOSED_EXPECTED_ACP_SUBJECT="+intent.PrincipalSnapshot.SubjectID,\n'
+     '\t\t\t\t"DECISION_LIVE_GUARD_COMPOSED_EXPECTED_ACP_ACTOR="+intent.PrincipalSnapshot.ActorID,\n'
+     '\t\t\t\t"DECISION_LIVE_GUARD_COMPOSED_WORKLOAD=runtime-guard-test")\n'
+     '\t\t\tif config := os.Getenv("ACP_GUARD_BOUND_CONFIG"); config != "" {\n'
+     '\t\t\t\tliveEnv = append(liveEnv, "DECISION_LIVE_GUARD_COMPOSED_BOUND_CONFIG="+config)\n'
+     '\t\t\t}\n'),
     ("\t\t\t\tvar original int64\n\t\t\t\terr := runtimePool.QueryRow(ctx, `\n\t\t\t\t\tSELECT version FROM runtime_circuit_breakers\n\t\t\t\t\tWHERE scope_kind='RUN' AND scope_id=$1\n\t\t\t\t`, runID).Scan(&original)\n\t\t\t\tif err != nil || original < 1 {\n\t\t\t\t\tpostflightDone <- fmt.Errorf(\"original Runtime breaker unavailable: %w\", err)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tchange, err := runtimePool.Exec(ctx, `\n\t\t\t\t\tUPDATE runtime_circuit_breakers\n\t\t\t\t\tSET version=version+1, updated_at=clock_timestamp()\n\t\t\t\t\tWHERE scope_kind='RUN' AND scope_id=$1 AND version=$2\n\t\t\t\t`, runID, original)\n\t\t\t\tif err != nil || change.RowsAffected() != 1 {\n\t\t\t\t\tpostflightDone <- fmt.Errorf(\"failed isolated breaker CAS: %v\", err)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tif err := os.WriteFile(filepath.Join(syncDir, \"postflight-breaker-changed\"), []byte(runID), 0600); err != nil {\n\t\t\t\t\tpostflightDone <- err\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tdeniedErr := waitFile(\"postflight-denied\")\n\t\t\t\t// Even after a test failure, restore only the exact fixture\n\t\t\t\t// value that this controller changed and never overwrite a\n\t\t\t\t// concurrent unrelated breaker generation.\n\t\t\t\trestore, restoreErr := runtimePool.Exec(ctx, `\n\t\t\t\t\tUPDATE runtime_circuit_breakers\n\t\t\t\t\tSET version=$2,updated_at=clock_timestamp()\n\t\t\t\t\tWHERE scope_kind='RUN' AND scope_id=$1 AND version=$3\n\t\t\t\t`, runID, original, original+1)\n\t\t\t\tif restoreErr != nil || restore.RowsAffected() != 1 {\n\t\t\t\t\tpostflightDone <- fmt.Errorf(\"failed isolated breaker cleanup: %v; postflight: %v\", restoreErr, deniedErr)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tif deniedErr != nil {\n\t\t\t\t\tpostflightDone <- deniedErr\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tif err := os.WriteFile(filepath.Join(syncDir, \"postflight-restored\"), []byte(runID), 0600); err != nil {\n\t\t\t\t\tpostflightDone <- err\n\t\t\t\t\treturn\n\t\t\t\t}\n", "\t\t\t\t// Reversible ACL fault on the independent reader only. The\n\t\t\t\t// Runtime breaker transition trigger must remain intact.\n\t\t\t\tvar allowed bool\n\t\t\t\tif err := runtimePool.QueryRow(ctx, \"SELECT has_table_privilege($1,'public.runtime_current_attempts','SELECT')\", executionReaderRole).Scan(&allowed); err != nil || !allowed {\n\t\t\t\t\tpostflightDone <- fmt.Errorf(\"missing initial execution reader SELECT: %v\", err)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tif _, err := runtimePool.Exec(ctx, \"REVOKE SELECT ON public.runtime_current_attempts FROM \"+executionReaderRole); err != nil {\n\t\t\t\t\tpostflightDone <- fmt.Errorf(\"isolated reader revoke: %w\", err)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tfaultErr := func() error {\n\t\t\t\t\tif err := runtimePool.QueryRow(ctx, \"SELECT has_table_privilege($1,'public.runtime_current_attempts','SELECT')\", executionReaderRole).Scan(&allowed); err != nil || allowed {\n\t\t\t\t\t\treturn fmt.Errorf(\"execution reader SELECT not revoked: %v\", err)\n\t\t\t\t\t}\n\t\t\t\t\tif err := os.WriteFile(filepath.Join(syncDir, \"postflight-execution-acl-revoked\"), []byte(runID), 0600); err != nil {\n\t\t\t\t\t\treturn err\n\t\t\t\t\t}\n\t\t\t\t\treturn waitFile(\"postflight-denied\")\n\t\t\t\t}()\n\t\t\t\tcleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)\n\t\t\t\t_, restoreErr := runtimePool.Exec(cleanupCtx, \"GRANT SELECT ON public.runtime_current_attempts TO \"+executionReaderRole)\n\t\t\t\tif restoreErr == nil {\n\t\t\t\t\trestoreErr = runtimePool.QueryRow(cleanupCtx, \"SELECT has_table_privilege($1,'public.runtime_current_attempts','SELECT')\", executionReaderRole).Scan(&allowed)\n\t\t\t\t}\n\t\t\t\tcleanupCancel()\n\t\t\t\tif restoreErr != nil || !allowed || faultErr != nil {\n\t\t\t\t\tpostflightDone <- fmt.Errorf(\"isolated ACL restore: %v allowed=%v; postflight: %v\", restoreErr, allowed, faultErr)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tif err := os.WriteFile(filepath.Join(syncDir, \"postflight-restored\"), []byte(runID), 0600); err != nil {\n\t\t\t\t\tpostflightDone <- err\n\t\t\t\t\treturn\n\t\t\t\t}\n"),
     ('real ComposedRunVerifier verified three authorities on same-Run ', marker + 'verified run='),
     ('real ComposedRunVerifier denied live postflight breaker drift same-Run ', marker + 'postflight run='),
@@ -60,10 +66,28 @@ decision_path = "internal/evidenceauthority/external_live_decision_test.go"
 anchor = '\t\t\t\t\t"ACP_ROOTS", "ACP_CERT", "ACP_KEY", "SYNC_DIR",\n'
 patch("decision", decision_path, "e98fc4693858f7c2960d00ef58b895f770141870", [
     (anchor, anchor + '\t\t\t\t\t"EXECUTION_ORIGIN", "EXECUTION_PEER", "EXECUTION_ROOTS", "EXECUTION_CERT", "EXECUTION_KEY",\n'
-     '\t\t\t\t\t"SUBJECT", "ACTOR", "WORKLOAD",\n'),
+     '\t\t\t\t\t"SUBJECT", "ACTOR", "WORKLOAD", "BOUND_CONFIG",\n'
+     '\t\t\t\t\t"EXPECTED_ACP_SUBJECT", "EXPECTED_ACP_ACTOR",\n'),
     ('real ComposedRunVerifier verified three authorities on same-Run ', marker + 'verified run='),
     ('real ComposedRunVerifier denied live postflight breaker drift same-Run ', marker + 'postflight run='),
     ('real ComposedRunVerifier denied revoked source same-Run ', marker + 'revoked run='),
     ('real independent three-source Guard composition failed', 'real independent four-source Guard composition failed'),
     ('actual triple-authority Guard evidence:', 'actual four-authority Guard evidence:'),
+])
+
+
+# Mount already-implemented owner candidate constructors only in the disposable test process.
+
+patch("acp", "cmd/acp-authority-api/main.go", "338a38f7c7431c2d7bdbfbf717b11546d35d80fd", [
+    ("\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler", "\t\t\treviewGuard, err := authorityhttp.NewGuardReviewCapabilityCandidateHandler(repo, publisher, c.guardPeer, c.tenant)\n\t\t\tif err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler"),
+    ("\t\t\tmux.Handle(authorityhttp.GuardCapabilityPath, readOnlyGuard)", "\t\t\tmux.Handle(authorityhttp.GuardCapabilityPath, readOnlyGuard)\n\t\t\tmux.Handle(authorityhttp.GuardReviewCapabilityPath, reviewGuard)"),
+    ("\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler", "\t\t\tboundReviewGuard, err := authorityhttp.NewGuardBoundReviewCapabilityCandidateHandler(repo, publisher, c.guardPeer, c.tenant)\n\t\t\tif err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler"),
+    ("\t\t\tmux.Handle(authorityhttp.GuardReviewCapabilityPath, reviewGuard)", "\t\t\tmux.Handle(authorityhttp.GuardReviewCapabilityPath, reviewGuard)\n\t\t\tmux.Handle(authorityhttp.GuardBoundReviewCapabilityPath, boundReviewGuard)"),
+])
+
+# Provision explicit test-only signed bindings; this is not an executor registry.
+
+patch("acp", "internal/runtimeinspect/live_execution_authority_test.go", "b9f662e4db564657855c2da0b1e1a65709faaeea", [
+    ("SchemaVersion: \"acp.release-publication.v1\", TenantID: target.TenantID", "SchemaVersion: \"acp.release-publication.v2\", TenantID: target.TenantID"),
+    ("\t\t\tEffectClass:  \"read_only\", Idempotency: \"safe\", TenantScoped: true,\n\t\t})", "\t\t\tEffectClass:  \"read_only\", Idempotency: \"safe\", TenantScoped: true,\n\t\t})\n\t\tconfig.ToolBindings = append(config.ToolBindings, authorityhttp.ReleaseToolBinding{\n\t\t\tSchemaVersion: \"acp.tool-binding.v1\", CapabilityID: id, CapabilityVersion: \"1.0.0\",\n\t\t\tToolID: \"fixture-\"+id, ToolVersion: \"1.0.0\", Audience: \"fixture-sre-executor\",\n\t\t})"),
 ])

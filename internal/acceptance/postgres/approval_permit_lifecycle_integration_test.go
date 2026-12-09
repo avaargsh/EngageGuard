@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"os"
@@ -29,16 +30,23 @@ func (s *lifecycleRiskSource) ReadCurrentRisk(_ context.Context, _ issuer.Review
 // The independent live authorities remain fixtures. The second read hook
 // commits a real approval revocation between the two gate observations.
 type approvalGateTestAuthority struct {
-	calls    int
-	onSecond func() error
+	calls      int
+	onSecond   func() error
+	credential executorpep.ExecutorCredential
+	current    issuer.Authorization
 }
 
-func (a *approvalGateTestAuthority) VerifyResolvedCurrent(_ context.Context, _, _, _ string, _ action.ActionRequest) error {
+func (a *approvalGateTestAuthority) VerifyResolvedCurrent(_ context.Context, peer executorpep.ExecutorCredential, _, _ string, _ action.ActionRequest) (issuer.Authorization, error) {
 	a.calls++
-	if a.calls == 2 && a.onSecond != nil {
-		return a.onSecond()
+	if peer != a.credential {
+		return issuer.Authorization{}, executorpep.ErrLiveDenied
 	}
-	return nil
+	if a.calls == 2 && a.onSecond != nil {
+		if err := a.onSecond(); err != nil {
+			return issuer.Authorization{}, err
+		}
+	}
+	return a.current, nil
 }
 
 func TestApprovalBoundPermitLifecycle(t *testing.T) {
@@ -179,11 +187,22 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 			}
 			assertCounts(1, 1, 1, 2)
 			root, identity := signedExecutorTestIdentity(t)
-			live := &approvalGateTestAuthority{}
-			gate, err := executorpep.NewResolvedGate(executorpep.Binding{
-				ExecutorSPIFFEID: "spiffe://platform.example/ns/sandbox/sa/executor",
-				TenantID:         resolved.TenantID, Audience: resolved.Audience, ClientRoot: root,
-			}, strict, live)
+			current, err := authority.VerifyIssue(ctx, resolved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := &approvalGateTestAuthority{current: current, credential: executorpep.ExecutorCredential{
+				SPIFFEID:        "spiffe://platform.example/ns/sandbox/sa/executor",
+				LeafSHA256:      sha256.Sum256(identity.Certificate[0]),
+				TrustRootSHA256: sha256.Sum256(root.Raw),
+			}}
+			gate, err := executorpep.NewResolvedGate(executorpep.ResolvedBinding{
+				Binding: executorpep.Binding{
+					ExecutorSPIFFEID: "spiffe://platform.example/ns/sandbox/sa/executor",
+					TenantID:         resolved.TenantID, Audience: resolved.Audience, ClientRoot: root,
+				},
+				ToolBindingDigest: resolved.ToolBindingDigest,
+			}, strict, live, activeCredentialFixture{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -198,6 +217,57 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 			}
 
 			if phase == "revoked" {
+				for _, tc := range []struct {
+					name   string
+					mutate func(*issuer.Authorization)
+				}{
+					{"live_attempt_drift", func(a *issuer.Authorization) { a.RuntimeAttemptID = "different-runtime-attempt" }},
+					{"live_turn_drift", func(a *issuer.Authorization) { a.TurnID = "different-turn" }},
+					{"live_approval_drift", func(a *issuer.Authorization) { a.ApprovalRef = "different-approval" }},
+					{"live_risk_drift", func(a *issuer.Authorization) { a.RiskRevision = "different-risk" }},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						live.calls = 0
+						live.current = current
+						defer func() { live.current = current }()
+						tc.mutate(&live.current)
+						// Each observation is locally valid for the action. Only
+						// the exact immutable issue evidence can reject this drift.
+						if !live.current.MatchesResolvedAction(resolved, time.Now()) {
+							t.Fatal("drift fixture is not an otherwise valid current observation")
+						}
+						if err := checkNetwork(t); !errors.Is(err, executorpep.ErrBlocked) || !errors.Is(err, ErrPreEffectBlocked) || live.calls != 1 {
+							t.Fatalf("current authority drift reached preflight: %v reads=%d", err, live.calls)
+						}
+						assertCounts(1, 1, 1, 2)
+					})
+				}
+				t.Run("live_risk_changes_between_reads", func(t *testing.T) {
+					live.calls = 0
+					live.onSecond = func() error {
+						live.current.RiskRevision = "different-risk"
+						return nil
+					}
+					defer func() {
+						live.onSecond = nil
+						live.current = current
+					}()
+					if err := checkNetwork(t); !errors.Is(err, executorpep.ErrBlocked) || !errors.Is(err, executorpep.ErrLiveDenied) || live.calls != 2 {
+						t.Fatalf("changing authority accepted: %v reads=%d", err, live.calls)
+					}
+					assertCounts(1, 1, 1, 2)
+				})
+				t.Run("live_same_authority_restored", func(t *testing.T) {
+					live.calls = 0
+					if err := checkNetwork(t); err != nil || live.calls != 2 {
+						t.Fatalf("original live authority: %v reads=%d", err, live.calls)
+					}
+					assertCounts(1, 1, 1, 2)
+				})
+				if t.Failed() {
+					return
+				}
+				t.Log("GUARD_RESOLVED_CURRENT_ISSUANCE_FENCE_PASS postgres=real mtls=real attempt=bound turn=bound approval=bound risk=bound drift=denied restored=true authority=fixture effect=absent production=false")
 				t.Run("mtls_gate_revocation_between_reads", func(t *testing.T) {
 					live.calls = 0
 					live.onSecond = func() error {
@@ -386,4 +456,11 @@ func TestApprovalRevokedAfterPermitCommit(t *testing.T) {
 	if hookCalls != 1 || permits != 1 || evidence != 1 || intents != 0 || events != 3 {
 		t.Fatalf("unexpected durable history: commits=%d permits=%d evidence=%d intents=%d events=%d", hookCalls, permits, evidence, intents, events)
 	}
+}
+
+// activeCredentialFixture is test-only; it is not an independent registry.
+type activeCredentialFixture struct{}
+
+func (activeCredentialFixture) ReadCurrentCredential(_ context.Context, scope executorpep.CredentialScope) (executorpep.CredentialObservation, error) {
+	return executorpep.CredentialObservation{Scope: scope, Revision: 1, ValidUntil: time.Now().Add(25 * time.Second)}, nil
 }

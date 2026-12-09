@@ -127,6 +127,57 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Require exact-source resolved executor credential qualification
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          log="$RUNNER_TEMP/resolved-executor-credential.log"
+          go test -race -count=1 -v ./internal/executorpep -run '^(TestResolvedGateExactCredentialLifecycleOverMTLS|TestResolvedGateRejectsChangedPeerCredentialDuringRead|TestResolvedGateRejectsIdentityAndMissingSources)$' | tee "$log"
+          for name in TestResolvedGateExactCredentialLifecycleOverMTLS TestResolvedGateRejectsChangedPeerCredentialDuringRead TestResolvedGateRejectsIdentityAndMissingSources; do
+            grep -F -- "--- PASS: $name (" "$log"
+          done
+          for phase in original_active same_SPIFFE_unknown_leaf rotated_old_leaf_revoked rotated_new_leaf_accepted wrong_pinned_root_observation revoked_between_live_reads authority_unavailable same_audience_different_binding; do
+            grep -F -- "--- PASS: TestResolvedGateExactCredentialLifecycleOverMTLS/$phase (" "$log"
+          done
+          grep -F 'GUARD_RESOLVED_EXECUTOR_CREDENTIAL_CANDIDATE_PASS mtls=real same_spiffe_distinct_leaf=true rotation=verified revoked=denied mid_read_revocation=denied outage=denied binding_drift=denied registry=fixture effect=absent production=false' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
+      - name: Require exact-source current issuance authority fence
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          test -n "$GUARD_PG_DSN"
+          log="$RUNNER_TEMP/resolved-current-authority.log"
+          go test -race -count=1 -v ./internal/executorpep -run '^TestResolvedGateTypedAuthorityFence$' | tee "$log"
+          for phase in tool_binding contract policy hash expired missing_attempt missing_turn missing_approval missing_risk mid_read_attempt mid_read_turn mid_read_approval mid_read_risk; do
+            grep -F -- "--- PASS: TestResolvedGateTypedAuthorityFence/$phase (" "$log"
+          done
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^TestApprovalBoundPermitLifecycle$' | tee -a "$log"
+          for phase in live_attempt_drift live_turn_drift live_approval_drift live_risk_drift live_risk_changes_between_reads live_same_authority_restored; do
+            grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/revoked/$phase (" "$log"
+          done
+          grep -F 'GUARD_RESOLVED_CURRENT_ISSUANCE_FENCE_PASS postgres=real mtls=real attempt=bound turn=bound approval=bound risk=bound drift=denied restored=true authority=fixture effect=absent production=false' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
+      - name: Require independent executor credential read candidate evidence
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          test -n "$GUARD_PG_DSN"
+          log="$RUNNER_TEMP/executor-credential-remote.log"
+          go test -race -count=1 -v ./internal/admission -run '^TestExecutorCredentialReadBoundaryPostgresMTLS$' | tee "$log"
+          for phase in active unknown_same_spiffe_leaf rotated_old_revoked rotated_new_active wrong_binding wrong_root wrong_leaf wrong_audience replay duplicate expired_receipt oversized_ttl invalid_revision inactive_receipt registry_acl_outage final_revision_drift final_revocation wrong_registry_identity; do
+            grep -F -- "--- PASS: TestExecutorCredentialReadBoundaryPostgresMTLS/$phase (" "$log"
+          done
+          grep -F 'GUARD_EXECUTOR_CREDENTIAL_REMOTE_READ_CANDIDATE_PASS mtls=real postgres=real registry=fixture reader=select_only challenge=fresh rotation=verified revoked=denied final_drift=denied acl_outage=denied effect=absent production=false' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
       - name: Require exact-source original identity PostgreSQL candidate evidence
         shell: bash
         env:
