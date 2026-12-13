@@ -8,7 +8,7 @@ This Quickstart only builds and tests the library and does not enable any protec
 
 Prerequisites:
 
-- Go 1.26.0 or newer. `go.mod` declares `go 1.26.0` and has no `toolchain` directive. GNU Make reads that directive (a later `toolchain` line would take its place), sets `GOTOOLCHAIN=local`, and exits if `go` is missing or older. It does not download a toolchain. GitHub Actions currently installs Go 1.26.11, which meets this minimum.
+- Go 1.26.0 or newer. `go.mod` declares `go 1.26.0` and has no `toolchain` directive. GNU Make reads that directive (a later `toolchain` line would take its place), sets `GOTOOLCHAIN=local`, and exits if `go` is missing or older. It does not download a toolchain. GitHub Actions currently installs Go 1.26.12, which meets this minimum.
 - GNU Make. BSD Make cannot run the root Makefile.
 - PostgreSQL is optional. Integration tests that need a database run only when `GUARD_PG_DSN` is set. CI sets `postgres://guard_ci:guard-ci-pass@127.0.0.1:5432/guard_ci?sslmode=disable` against PostgreSQL 16. Leave `GUARD_LIVE_RUNTIME_SAFETY` and `GUARD_EXTERNAL_LIVE_PLAN` unset for a normal local run; those tests stay skipped unless the variable is exactly `1`.
 
