@@ -3,7 +3,7 @@ name: Go EngageGuard action tests
 on:
   pull_request:
   push:
-    branches: ['feature/**', 'fix/**']
+    branches: ['main', 'feature/**', 'fix/**']
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ env:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -47,6 +47,17 @@ jobs:
       - run: go mod verify
       - run: go test -race -count=1 ./...
       - run: go vet ./...
+      - name: Scan Go source for known vulnerabilities
+        env:
+          GOBIN: ${{ runner.temp }}/guard-scan-tools
+          GOVULNDB: https://vuln.go.dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          go version -m "$GOBIN/govulncheck"
+          "$GOBIN/govulncheck" ./...
+          git diff --exit-code -- go.mod go.sum
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22.16.0'
