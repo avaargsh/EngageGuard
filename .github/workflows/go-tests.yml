@@ -45,19 +45,38 @@ jobs:
           test "$(go env GOVERSION)" = "go1.26.12"
           go version
       - run: go mod verify
+      - run: go mod tidy -diff
       - run: go test -race -count=1 ./...
       - run: go vet ./...
-      - name: Scan Go source for known vulnerabilities
+      - name: Scan Go source and tests for known vulnerabilities
         env:
           GOBIN: ${{ runner.temp }}/guard-scan-tools
           GOVULNDB: https://vuln.go.dev
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p "$GOBIN" "$RUNNER_TEMP/guard-vulnerability-report"
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-          go version -m "$GOBIN/govulncheck"
-          "$GOBIN/govulncheck" ./...
+          go version -m "$GOBIN/govulncheck" | tee "$RUNNER_TEMP/guard-vulnerability-report/scanner.txt"
+          printf 'source_sha=%s\ngo=%s\nscanner=golang.org/x/vuln/cmd/govulncheck@v1.10.0\ndatabase=https://vuln.go.dev\n' "$(git rev-parse HEAD)" "$(go env GOVERSION)" > "$RUNNER_TEMP/guard-vulnerability-report/context.txt"
+          for scope in source tests; do
+            args=()
+            if [[ "$scope" == tests ]]; then args=(-test); fi
+            "$GOBIN/govulncheck" "${args[@]}" -show verbose -db https://vuln.go.dev ./... 2>&1 | tee "$RUNNER_TEMP/guard-vulnerability-report/$scope.txt"
+            if grep -Eq '^Vulnerability #[0-9]+:' "$RUNNER_TEMP/guard-vulnerability-report/$scope.txt"; then
+              echo 'scan reported a vulnerability record, including module-only findings; fail closed' >&2
+              exit 1
+            fi
+          done
           git diff --exit-code -- go.mod go.sum
+      - name: Retain vulnerability scan evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: go-vulnerability-${{ github.sha }}
+          path: ${{ runner.temp }}/guard-vulnerability-report/
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22.16.0'
