@@ -133,7 +133,10 @@ func TestFinanceReadPermitBindsExactArgumentsAndCurrentApproval(t *testing.T) {
 	}}
 	binding := approval.Binding{TenantID: tenant, OperationID: op.OperationID, ActionHash: hash, PolicyVersion: resolved.PolicyVersion}
 	risk := &lifecycleRiskSource{evidence: issuer.RiskEvidence{
-		Binding: issuer.ReviewBinding(binding), Revision: riskRevision, Status: issuer.RiskAllowed, ValidUntil: expires,
+		Binding: issuer.ReviewBinding(binding), DecisionID: "11111111-1111-4111-8111-111111111111",
+		Revision: riskRevision, PolicyDigest: strings.Repeat("c", 64), EvidenceDigest: strings.Repeat("d", 64),
+		RevocationEpoch: 1, Status: issuer.RiskAllowed, IssuedAt: time.Now().UTC().Add(-time.Second),
+		ValidUntil: expires,
 	}}
 	authority, err := issuer.NewReviewBoundAuthority(base, reader, risk, time.Now)
 	if err != nil {
