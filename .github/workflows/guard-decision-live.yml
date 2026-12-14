@@ -154,7 +154,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: avaargsh/agent-control-panel
-          ref: 006a1d6fef9e99bbc901c1d1e5c23f815b2cc005
+          ref: f576cb581ec298acde8f01a17338eafa40f0392a
           path: acp
           persist-credentials: false
       - name: Verify exact ACP and Guard source
@@ -162,7 +162,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git -C acp rev-parse HEAD)" = '006a1d6fef9e99bbc901c1d1e5c23f815b2cc005'
+          test "$(git -C acp rev-parse HEAD)" = 'f576cb581ec298acde8f01a17338eafa40f0392a'
           git -C guard rev-parse HEAD
           git -C acp rev-parse HEAD
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
