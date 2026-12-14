@@ -62,6 +62,17 @@ patch("runtime-api", runtime_path, "8ccdb4cd960ca4028c3359713a3e2912f8a2327f", [
     (anchor, anchor + "".join('\t\t\t"' + prefix + name + '",\n' for name in names)),
 ])
 
+
+# The expanded verified/postflight/revoked test driver performs additional
+# real mTLS and database probes before Decision publishes source-revoked.
+# Allow the pinned disposable Runtime test to wait for that actual marker;
+# the enclosing context, denial assertion and subprocess PASS remain required.
+patch("runtime-api", "internal/store/postgres/decision_continuation_live_worker_test.go",
+      "c8495cbcc7406e0a5c549ea1201f75ae868c28b8", [
+    ('waitContinuationFixture(t, ctx, filepath.Join(dir, "source-revoked"), 15*time.Second)',
+     'waitContinuationFixture(t, ctx, filepath.Join(dir, "source-revoked"), 90*time.Second)'),
+])
+
 decision_path = "internal/evidenceauthority/external_live_decision_test.go"
 anchor = '\t\t\t\t\t"ACP_ROOTS", "ACP_CERT", "ACP_KEY", "SYNC_DIR",\n'
 patch("decision", decision_path, "e98fc4693858f7c2960d00ef58b895f770141870", [

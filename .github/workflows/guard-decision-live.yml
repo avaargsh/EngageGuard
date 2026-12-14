@@ -107,7 +107,7 @@ jobs:
           test -z "$(git -C runtime-api ls-files --others --exclude-standard)"
           test -z "$(git -C decision ls-files --others --exclude-standard)"
           test "$(git -C acp diff --name-only | sort)" = "$(printf '%s\n' internal/runtimeinspect/cross_service_process_test.go internal/runtimeinspect/live_runtime_decision_test.go internal/runtimeinspect/live_execution_authority_test.go cmd/acp-authority-api/main.go | sort)"
-          test "$(git -C runtime-api diff --name-only)" = 'internal/store/postgres/decision_checkpoint_temporal_e2e_test.go'
+          test "$(git -C runtime-api diff --name-only | sort)" = "$(printf '%s\n' internal/store/postgres/decision_checkpoint_temporal_e2e_test.go internal/store/postgres/decision_continuation_live_worker_test.go | sort)"
           test "$(git -C decision diff --name-only)" = 'internal/evidenceauthority/external_live_decision_test.go'
           for repo in acp runtime-api decision; do git -C "$repo" diff --check; done
       - name: Create separate authoritative databases
