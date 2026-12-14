@@ -53,11 +53,12 @@ type revokeRequest struct {
 }
 
 type reviewReceipt struct {
-	ApprovalID string `json:"approval_id"`
-	Status     Status `json:"status"`
-	Revision   uint64 `json:"revision"`
-	Revoked    bool   `json:"revoked"`
-	ExpiresAt  string `json:"expires_at"`
+	OperationID string `json:"operation_id,omitempty"`
+	ApprovalID  string `json:"approval_id"`
+	Status      Status `json:"status"`
+	Revision    uint64 `json:"revision"`
+	Revoked     bool   `json:"revoked"`
+	ExpiresAt   string `json:"expires_at"`
 }
 
 // Reuse the canonical struct encoding convention used by existing Guard
@@ -171,13 +172,19 @@ func (h *reviewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(reviewReceipt{
+	receipt := reviewReceipt{
 		ApprovalID: record.ID,
 		Status:     record.Status,
 		Revision:   record.Revision,
 		Revoked:    !record.RevokedAt.IsZero(),
 		ExpiresAt:  record.ExpiresAt.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
-	})
+	}
+	// The new recovery route binds its receipt to the exact operation.
+	// Preserve the established wire shape for query-by-ID and mutations.
+	if r.URL.Path == "/internal/v1/approvals:query-operation" {
+		receipt.OperationID = record.Binding.OperationID
+	}
+	_ = json.NewEncoder(w).Encode(receipt)
 }
 
 func writeReviewError(w http.ResponseWriter, err error) {
