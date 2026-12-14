@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,7 +73,9 @@ func TestApprovalBoundPermitLifecycle(t *testing.T) {
 					TenantID: resolved.TenantID, OperationID: resolved.OperationID,
 					ActionHash: fixture.result.ActionHash, PolicyVersion: resolved.PolicyVersion,
 				},
-				Revision: fixture.result.RiskRevision, Status: issuer.RiskAllowed,
+				DecisionID: "risk-decision-fixture", Revision: fixture.result.RiskRevision,
+				PolicyDigest: strings.Repeat("a", 64), EvidenceDigest: strings.Repeat("b", 64),
+				RevocationEpoch: 1, Status: issuer.RiskAllowed, IssuedAt: time.Now().UTC().Add(-time.Minute),
 				ValidUntil: fixture.result.ValidUntil,
 			}}
 			authority, err := issuer.NewReviewBoundAuthority(fixture, reader, risk, time.Now)
@@ -343,8 +346,11 @@ func TestApprovalRevokedAfterPermitCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	risk := &lifecycleRiskSource{evidence: issuer.RiskEvidence{
-		Binding: issuer.ReviewBinding(binding), Revision: fixture.result.RiskRevision,
-		Status: issuer.RiskAllowed, ValidUntil: fixture.result.ValidUntil,
+		Binding: issuer.ReviewBinding(binding), DecisionID: "risk-decision-fixture",
+		Revision: fixture.result.RiskRevision, PolicyDigest: strings.Repeat("a", 64),
+		EvidenceDigest: strings.Repeat("b", 64), RevocationEpoch: 1,
+		Status: issuer.RiskAllowed, IssuedAt: time.Now().UTC().Add(-time.Minute),
+		ValidUntil: fixture.result.ValidUntil,
 	}}
 	authority, err := issuer.NewReviewBoundAuthority(fixture, reader, risk, time.Now)
 	if err != nil {
