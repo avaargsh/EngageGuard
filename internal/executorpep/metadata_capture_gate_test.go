@@ -15,7 +15,7 @@ func TestMetadataCaptureResolvedGate(t *testing.T) {
 	peer := verifiedPeer(t, ca, goodExecutorID)
 	a := resolvedActionFixture()
 	binding := ResolvedBinding{
-		Binding: Binding{ExecutorSPIFFEID: goodExecutorID, TenantID: "tenant-a", Audience: "data-agent", ClientRoot: ca.cert},
+		Binding:           Binding{ExecutorSPIFFEID: goodExecutorID, TenantID: "tenant-a", Audience: "data-agent", ClientRoot: ca.cert},
 		ToolBindingDigest: a.ToolBindingDigest,
 	}
 	a.Capability.ID = "data.metadata.lineage.capture"
