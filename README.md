@@ -23,6 +23,8 @@ EngageGuard owns canonical action resolution, authorization decisions, risk eval
 - `workspace.write` argument allowlist and lexical path checks.
 - Historical fixed-shape WorkspaceWrite v0.1 hash retained as a compatibility vector, not a general executor.
 
+Runnable examples of these primitives: [docs/usage-examples.md](docs/usage-examples.md).
+
 ## Still required before protected execution
 
 The HTTP Admission, PostgreSQL acceptance, migration, SPIFFE identity, Permit-claim and ledger-integrity work is being developed as a stacked Draft PR series. These slices are not a production authorization path by themselves. The following remain release gates:
