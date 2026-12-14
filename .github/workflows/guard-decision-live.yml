@@ -73,10 +73,10 @@ jobs:
           git -C guard rev-parse HEAD
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: false
       - name: Verify patched toolchain
-        run: test "$(go env GOVERSION)" = "go1.27.4"
+        run: test "$(go env GOVERSION)" = "go1.27.5"
       - name: Apply exact test-only ACP Runtime current Attempt ACL fixture
         shell: bash
         run: |
@@ -217,12 +217,12 @@ jobs:
           git -C acp rev-parse HEAD
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: false
       - name: Compile actual Guard reviewer client
         working-directory: guard
         run: |
-          test "$(go env GOVERSION)" = 'go1.27.4'
+          test "$(go env GOVERSION)" = 'go1.27.5'
           go test -race -c -o "$RUNNER_TEMP/live-reviewer-client" ./internal/admission
       - name: Generate disposable TLS 1.3 authority and Guard credentials
         shell: bash
@@ -320,14 +320,14 @@ jobs:
           test "$(git -C acp rev-parse HEAD)" = 'edef3926d97ca8c9babbc085760c021ea87173f5'
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: false
       - name: Compile pinned ACP reviewer action evidence client
         working-directory: acp
         shell: bash
         run: |
           set -euo pipefail
-          test "$(go env GOVERSION)" = 'go1.27.4'
+          test "$(go env GOVERSION)" = 'go1.27.5'
           driver=internal/admission/external_guard_action_evidence_live_test.go
           test ! -e "$driver"
           cp ../guard/testdata/interop/acp_reviewer_action_evidence_live_test.go "$driver"
