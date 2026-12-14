@@ -107,7 +107,7 @@ func TestReviewHTTPBoundary(t *testing.T) {
 			if tc.name == "revoke" && (stub.event != "r1" || stub.rev != 1) {
 				t.Fatal("incorrect revocation arguments")
 			}
-			if out.Code == 200 && (strings.Contains(out.Body.String(), "action_hash") || strings.Contains(out.Body.String(), "requester")) {
+			if out.Code == 200 && (strings.Contains(out.Body.String(), "action_hash") || strings.Contains(out.Body.String(), "requester") || strings.Contains(out.Body.String(), "operation_id")) {
 				t.Fatal("internal evidence leaked")
 			}
 		})
@@ -230,7 +230,7 @@ func TestQueryOperationHTTP(t *testing.T) {
 				t.Fatalf("status=%d calls=%d body=%s", out.Code, stub.calls, out.Body.String())
 			}
 			if tc.code == 200 {
-				if stub.op != "op" || stub.id != "" || !strings.Contains(out.Body.String(), `"approval_id":"recovered-id"`) || !strings.Contains(out.Body.String(), `"revision":1`) {
+				if stub.op != "op" || stub.id != "" || !strings.Contains(out.Body.String(), `"operation_id":"op"`) || !strings.Contains(out.Body.String(), `"approval_id":"recovered-id"`) || !strings.Contains(out.Body.String(), `"revision":1`) {
 					t.Fatalf("wrong recovery receipt: %s", out.Body.String())
 				}
 				if strings.Contains(out.Body.String(), "requester") || strings.Contains(out.Body.String(), "action_hash") || strings.Contains(out.Body.String(), "tenant_id") {

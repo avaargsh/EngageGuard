@@ -22,7 +22,7 @@ import (
 // A fresh mTLS connection and service instance query the same persistent
 // approval using only the operation identifier. The authority is deliberately
 // a test fixture; TLS, handler, service and independent PostgreSQL pools are real.
-func assertOperationRecovery(t *testing.T, store *Postgres, resolved action.ActionRequest, want Record, root *x509.Certificate, cert tls.Certificate) {
+func assertOperationRecovery(t *testing.T, store *Postgres, resolved action.ActionRequest, want Record, root *x509.Certificate, cert, serverCert tls.Certificate) {
 	t.Helper()
 	const reviewer = "spiffe://review.example/reviewer/alice"
 	identity, err := NewMTLSReviewIdentity("review.example", map[string]Principal{
@@ -39,11 +39,12 @@ func assertOperationRecovery(t *testing.T, store *Postgres, resolved action.Acti
 	server := httptest.NewUnstartedServer(handler)
 	cas := x509.NewCertPool()
 	cas.AddCert(root)
-	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: cas}
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: cas, Certificates: []tls.Certificate{serverCert}}
 	server.StartTLS()
 	defer server.Close()
 	base := server.Client().Transport.(*http.Transport).Clone()
 	base.TLSClientConfig.MinVersion = tls.VersionTLS13
+	base.TLSClientConfig.RootCAs = cas
 	base.TLSClientConfig.Certificates = []tls.Certificate{cert}
 	base.DisableKeepAlives = true
 	defer base.CloseIdleConnections()
@@ -65,8 +66,11 @@ func assertOperationRecovery(t *testing.T, store *Postgres, resolved action.Acti
 		t.Fatal(err)
 	}
 	expires, err := time.Parse(time.RFC3339Nano, got.ExpiresAt)
-	if err != nil || got.ApprovalID != want.ID || got.Status != want.Status || got.Revision != want.Revision || got.Revoked != !want.RevokedAt.IsZero() || !expires.Equal(want.ExpiresAt) {
+	if err != nil || got.OperationID != resolved.OperationID || got.ApprovalID != want.ID || got.Status != want.Status || got.Revision != want.Revision || got.Revoked != !want.RevokedAt.IsZero() || !expires.Equal(want.ExpiresAt) {
 		t.Fatalf("reconnect returned unexpected durable receipt: %+v want %+v", got, want)
+	}
+	if binary := os.Getenv("ACP_APPROVAL_CLI_BIN"); binary != "" {
+		assertACPApprovalStatusCLI(t, binary, server.URL, root, cert, got)
 	}
 }
 
@@ -129,9 +133,10 @@ func TestPostgresApprovalIndependentPools(t *testing.T) {
 	}
 	root, rootKey, _ := reviewTestCert(t, nil, nil, "")
 	_, _, credential := reviewTestCert(t, root, rootKey, "spiffe://review.example/reviewer/alice")
+	serverCert := approvalCLIServerCertificate(t, root, rootKey)
 	t.Run("operation_reconnect_pending", func(t *testing.T) {
-		assertOperationRecovery(t, a, resolved, r, root, credential)
-		assertOperationRecovery(t, b, resolved, r, root, credential)
+		assertOperationRecovery(t, a, resolved, r, root, credential, serverCert)
+		assertOperationRecovery(t, b, resolved, r, root, credential, serverCert)
 		for _, tc := range []struct {
 			name   string
 			change func(*Binding)
@@ -207,7 +212,7 @@ func TestPostgresApprovalIndependentPools(t *testing.T) {
 		t.Fatalf("read: %+v %v", fresh, err)
 	}
 	t.Run("operation_reconnect_approved", func(t *testing.T) {
-		assertOperationRecovery(t, b, resolved, x.r, root, credential)
+		assertOperationRecovery(t, b, resolved, x.r, root, credential, serverCert)
 	})
 	t.Run("effective_approved", func(t *testing.T) {
 		got, err := b.GetEffectiveApproved(ctx, binding, r.ID)
@@ -262,7 +267,7 @@ func TestPostgresApprovalIndependentPools(t *testing.T) {
 		t.Fatalf("revoked replay: %+v %v", replay, err)
 	}
 	t.Run("operation_reconnect_revoked", func(t *testing.T) {
-		assertOperationRecovery(t, a, resolved, revoked, root, credential)
+		assertOperationRecovery(t, a, resolved, revoked, root, credential, serverCert)
 	})
 	t.Run("effective_revoked", func(t *testing.T) {
 		got, err := a.GetEffectiveApproved(ctx, binding, r.ID)
