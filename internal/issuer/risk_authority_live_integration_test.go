@@ -79,18 +79,18 @@ func TestPostgresRiskAuthorityMTLSReadAndRevoke(t *testing.T) {
 	policyDigest := sha256.Sum256(policyDocument)
 	policy := riskauthority.PolicyManifest{
 		SchemaVersion: riskauthority.PolicySchemaV1,
-		TenantID: riskReaderTenant, PolicyVersion: riskReaderPolicyVersion,
-		PolicyDigest: hex.EncodeToString(policyDigest[:]),
-		EvaluatorSPIFFE: "spiffe://platform.example/ns/tenant-a/sa/risk-evaluator",
+		TenantID:      riskReaderTenant, PolicyVersion: riskReaderPolicyVersion,
+		PolicyDigest:       hex.EncodeToString(policyDigest[:]),
+		EvaluatorSPIFFE:    "spiffe://platform.example/ns/tenant-a/sa/risk-evaluator",
 		EvaluatorPublicKey: base64.StdEncoding.EncodeToString(evaluatorPublic),
-		PolicyDocument: policyDocument, NotBefore: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour),
+		PolicyDocument:     policyDocument, NotBefore: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour),
 	}
 	policyBytes, err := json.Marshal(policy)
 	if err != nil {
 		t.Fatal(err)
 	}
 	signedPolicy := riskauthority.SignedPolicyManifest{
-		Manifest: policy,
+		Manifest:  policy,
 		Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(rootPrivate, policyBytes)),
 	}
 
@@ -98,11 +98,11 @@ func TestPostgresRiskAuthorityMTLSReadAndRevoke(t *testing.T) {
 	evidenceDigest := sha256.Sum256([]byte("independent evaluator evidence fixture"))
 	assertion := riskauthority.EvaluationAssertion{
 		SchemaVersion: riskauthority.EvaluationSchemaV1,
-		AssertionID: "11111111-1111-4111-8111-111111111111",
-		TenantID: binding.TenantID, OperationID: binding.OperationID,
+		AssertionID:   "11111111-1111-4111-8111-111111111111",
+		TenantID:      binding.TenantID, OperationID: binding.OperationID,
 		ActionHash: binding.ActionHash, PolicyVersion: binding.PolicyVersion,
 		PolicyDigest: policy.PolicyDigest, EvidenceDigest: hex.EncodeToString(evidenceDigest[:]),
-		Status: riskauthority.StatusAllow, IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(2*time.Minute),
+		Status: riskauthority.StatusAllow, IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(2 * time.Minute),
 	}
 	assertionBytes, err := json.Marshal(assertion)
 	if err != nil {
@@ -221,7 +221,7 @@ func TestPostgresRiskAuthorityMTLSReadAndRevoke(t *testing.T) {
 
 	revoke := riskauthority.RevokeRequest{
 		SchemaVersion: riskauthority.RevokeRequestSchemaV1,
-		TenantID: riskReaderTenant, DecisionID: assertion.AssertionID,
+		TenantID:      riskReaderTenant, DecisionID: assertion.AssertionID,
 		ExpectedRevision: revision, ReasonDigest: strings.Repeat("c", 64),
 	}
 	post(clientFor(revokerCert), riskauthority.RevokePath, revoke, http.StatusOK)
