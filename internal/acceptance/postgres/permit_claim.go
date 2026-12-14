@@ -38,6 +38,7 @@ type permitClaimBinding struct {
 	TenantID                 string
 	OperationID              string
 	RunID                    string
+	RuntimeAttemptID         string
 	DecisionID               string
 	PlanID                   string
 	PlanHash                 string
@@ -86,9 +87,17 @@ func (s *Store) ClaimResolvedActionIntent(
 	if err != nil {
 		return DispatchIntent{}, fmt.Errorf("%w: %v", ErrPermitMismatch, err)
 	}
+	var sandboxAttempt string
+	if resolved.Capability.ID == action.SandboxOCIStartCapability {
+		binding, err := resolved.OCIStartBinding()
+		if err != nil {
+			return DispatchIntent{}, ErrPermitMismatch
+		}
+		sandboxAttempt = binding.RuntimeAttemptID
+	}
 	return s.claimAuthorizedIntent(ctx, permitID, permitClaimBinding{
 		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
-		RunID: resolved.RunID, DecisionID: resolved.DecisionID,
+		RunID: resolved.RunID, RuntimeAttemptID: sandboxAttempt, DecisionID: resolved.DecisionID,
 		PlanID: resolved.PlanID, PlanHash: resolved.PlanHash,
 		StepID: resolved.StepID, CapabilityID: resolved.Capability.ID,
 		CapabilityVersion:        resolved.Capability.Version,
@@ -124,14 +133,14 @@ func (s *Store) claimAuthorizedIntent(
 	}
 
 	var state, actionHash, bindingDigest, audience, policyVersion, evidenceRunID string
-	var evidenceDecisionID, evidencePlanID, evidencePlanHash, evidenceStepID sql.NullString
+	var evidenceDecisionID, evidencePlanID, evidencePlanHash, evidenceStepID, evidenceRuntimeAttemptID sql.NullString
 	var evidenceCapabilityID, evidenceCapabilityVersion, evidenceCapabilityContractSHA256, evidenceResourceRef sql.NullString
 	var unexpired, notRevoked bool
 	err = tx.QueryRowContext(ctx, `
 		SELECT p.state, p.action_hash, p.binding_digest, p.audience, p.policy_version,
 			p.expires_at > clock_timestamp(), p.revoked_at IS NULL,
 			e.run_id,e.decision_id,e.plan_id,e.plan_hash,e.step_id,
-			e.capability_id,e.capability_version,e.capability_contract_sha256,e.resource_ref
+			e.capability_id,e.capability_version,e.capability_contract_sha256,e.resource_ref,e.runtime_attempt_id
 		FROM guard_permits p
 		JOIN guard_permit_authority_evidence e
 		  ON e.tenant_id=p.tenant_id
@@ -144,7 +153,7 @@ func (s *Store) claimAuthorizedIntent(
 		&unexpired, &notRevoked, &evidenceRunID,
 		&evidenceDecisionID, &evidencePlanID, &evidencePlanHash, &evidenceStepID,
 		&evidenceCapabilityID, &evidenceCapabilityVersion,
-		&evidenceCapabilityContractSHA256, &evidenceResourceRef,
+		&evidenceCapabilityContractSHA256, &evidenceResourceRef, &evidenceRuntimeAttemptID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DispatchIntent{}, ErrPermitUnavailable
@@ -164,6 +173,7 @@ func (s *Store) claimAuthorizedIntent(
 	}
 	if binding.RequireActionRequestV1 &&
 		(evidenceRunID != binding.RunID ||
+			(binding.RuntimeAttemptID != "" && (!evidenceRuntimeAttemptID.Valid || evidenceRuntimeAttemptID.String != binding.RuntimeAttemptID)) ||
 			!evidenceDecisionID.Valid || evidenceDecisionID.String != binding.DecisionID ||
 			!evidencePlanID.Valid || evidencePlanID.String != binding.PlanID ||
 			!evidencePlanHash.Valid || evidencePlanHash.String != binding.PlanHash ||
