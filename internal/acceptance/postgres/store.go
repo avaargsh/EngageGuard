@@ -370,10 +370,10 @@ func NewWithTrustedSchema(db *sql.DB, schema string) (*Store, error) {
 // from the untrusted ActionSubmission. Exactly one operation and one outbox
 // event are committed per tenant/key. No external effects occur here.
 func (s *Store) Accept(ctx context.Context, tenantID, submissionKey string, raw []byte) (Operation, bool, error) {
-	return s.accept(ctx, tenantID, submissionKey, raw, nil)
+	return s.accept(ctx, tenantID, submissionKey, raw, nil, nil)
 }
 
-func (s *Store) accept(ctx context.Context, tenantID, submissionKey string, raw []byte, identity *originalAdmissionIdentity) (Operation, bool, error) {
+func (s *Store) accept(ctx context.Context, tenantID, submissionKey string, raw []byte, identity *originalAdmissionIdentity, fence *originalIdentityWriterFence) (Operation, bool, error) {
 	if s == nil || s.db == nil {
 		return Operation{}, false, errors.New("Guard admission database unavailable")
 	}
@@ -393,6 +393,11 @@ func (s *Store) accept(ctx context.Context, tenantID, submissionKey string, raw 
 		return Operation{}, false, fmt.Errorf("begin submission acceptance: %w", err)
 	}
 	defer tx.Rollback()
+	if fence != nil {
+		if err := fence.verify(ctx, tx, s.trustedSchema); err != nil {
+			return Operation{}, false, err
+		}
+	}
 	if identity != nil {
 		if err := s.checkOriginalIdentityCandidate(ctx, tx); err != nil {
 			return Operation{}, false, err
@@ -432,6 +437,11 @@ func (s *Store) accept(ctx context.Context, tenantID, submissionKey string, raw 
 				return Operation{}, false, err
 			}
 		}
+		if fence != nil {
+			if err := fence.verify(ctx, tx, s.trustedSchema); err != nil {
+				return Operation{}, false, err
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return Operation{}, false, fmt.Errorf("commit Guard replay read: %w", err)
 		}
@@ -465,6 +475,11 @@ func (s *Store) accept(ctx context.Context, tenantID, submissionKey string, raw 
 	`, tenantID, op.OperationID)
 	if err != nil {
 		return Operation{}, false, fmt.Errorf("append Guard accepted outbox: %w", err)
+	}
+	if fence != nil {
+		if err := fence.verify(ctx, tx, s.trustedSchema); err != nil {
+			return Operation{}, false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Operation{}, false, fmt.Errorf("commit Guard acceptance: %w", err)

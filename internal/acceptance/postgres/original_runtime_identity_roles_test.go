@@ -100,10 +100,55 @@ func TestOriginalIdentityIndependentDatabaseRolesCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	op, created, err := writerStore.acceptWithOriginalIdentity(ctx, identity, "role-bound", sampleSubmission())
+	fence := originalIdentityWriterFence{writerRole: writerRole, readerRole: readerRole}
+	op, created, err := writerStore.acceptWithAttestedOriginalIdentity(ctx, fence, identity, "role-bound", sampleSubmission())
 	if err != nil || !created {
 		t.Fatalf("restricted writer acceptance: %+v %v %v", op, created, err)
 	}
+	// The strict candidate must not silently use an administrator or a
+	// reader even when its configured schema and identity bytes are valid.
+	readerStore, err := NewWithTrustedSchema(reader, store.trustedSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range []*Store{store, readerStore} {
+		got, created, err := candidate.acceptWithAttestedOriginalIdentity(ctx, fence, identity, "role-bound", sampleSubmission())
+		if !errors.Is(err, ErrOriginalIdentityRoleUnsafe) || created || got != (Operation{}) {
+			t.Fatalf("wrong pool accepted: %+v %v %v", got, created, err)
+		}
+	}
+	for _, tc := range []struct {
+		change, restore string
+	}{
+		{"GRANT INSERT ON guard_permits TO " + writerRole, "REVOKE INSERT ON guard_permits FROM " + writerRole},
+		{"GRANT SELECT (actor_id) ON guard_original_runtime_identities TO PUBLIC", "REVOKE SELECT (actor_id) ON guard_original_runtime_identities FROM PUBLIC"},
+		{"GRANT SELECT ON guard_original_runtime_identities TO " + thirdRole, "REVOKE SELECT ON guard_original_runtime_identities FROM " + thirdRole},
+	} {
+		exec(tc.change)
+		for _, key := range []string{"role-bound", "new-under-role-drift"} {
+			got, created, err := writerStore.acceptWithAttestedOriginalIdentity(ctx, fence, identity, key, sampleSubmission())
+			if !errors.Is(err, ErrOriginalIdentityRoleUnsafe) || created || got != (Operation{}) {
+				t.Fatalf("transaction role drift accepted: %s %+v %v %v", key, got, created, err)
+			}
+		}
+		exec(tc.restore)
+		got, created, err := writerStore.acceptWithAttestedOriginalIdentity(ctx, fence, identity, "role-bound", sampleSubmission())
+		if err != nil || created || got != op {
+			t.Fatalf("transaction role recovery: %+v %v %v", got, created, err)
+		}
+	}
+	var operations, snapshots, identities, events int
+	if err := db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM guard_action_operations),
+		(SELECT count(*) FROM guard_accepted_submission_snapshots),
+		(SELECT count(*) FROM guard_original_runtime_identities),
+		(SELECT count(*) FROM guard_outbox_events)`).Scan(&operations, &snapshots, &identities, &events); err != nil {
+		t.Fatal(err)
+	}
+	if operations != 1 || snapshots != 1 || identities != 1 || events != 1 {
+		t.Fatalf("role drift left records: %d %d %d %d", operations, snapshots, identities, events)
+	}
+	t.Log("GUARD_ORIGINAL_IDENTITY_TX_ROLE_CANDIDATE_PASS wrong_pool=denied replay=denied fresh=denied public=denied third_role=denied restored=true production=false")
 	var actor string
 	if err := reader.QueryRowContext(ctx, "SELECT actor_id FROM guard_original_runtime_identities WHERE tenant_id=$1 AND operation_id=$2", op.TenantID, op.OperationID).Scan(&actor); err != nil || actor != identity.ActorID {
 		t.Fatalf("restricted reader: %q %v", actor, err)

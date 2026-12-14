@@ -41,8 +41,18 @@ func verifyOriginalIdentityRoleCandidate(ctx context.Context, pool *sql.DB, sche
 		return fmt.Errorf("%w: acquire login session: %v", ErrOriginalIdentityRoleUnsafe, err)
 	}
 	defer conn.Close()
+	return verifyOriginalIdentityRoleSessionCandidate(ctx, conn, schema, role, writer)
+}
+
+// Both *sql.Conn and *sql.Tx implement this interface; a strict acceptance
+// call uses its actual transaction, not a separately borrowed pool session.
+type originalIdentityQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func verifyOriginalIdentityRoleSessionCandidate(ctx context.Context, conn originalIdentityQueryer, schema, role string, writer bool) error {
 	var safe bool
-	err = conn.QueryRowContext(ctx, `
+	err := conn.QueryRowContext(ctx, `
 		SELECT session_user=$1::name AND current_user=$1::name
 		  AND COALESCE((SELECT rolcanlogin AND NOT
 		      (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
