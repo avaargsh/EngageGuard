@@ -3,6 +3,7 @@ package issuer
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,7 +49,9 @@ func TestReviewBoundAuthorityRequiresIndependentCurrentEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	risk := RiskEvidence{
-		Binding: ReviewBinding(b), Revision: base.RiskRevision, Status: RiskAllowed,
+		Binding: ReviewBinding(b), DecisionID: "risk-decision-1", Revision: base.RiskRevision,
+		PolicyDigest: strings.Repeat("a", 64), EvidenceDigest: strings.Repeat("b", 64),
+		RevocationEpoch: 4, Status: RiskAllowed, IssuedAt: now.Add(-time.Minute),
 		ValidUntil: now.Add(30 * time.Second),
 	}
 
