@@ -312,8 +312,11 @@ func TestExternalLiveACPReviewerClient(t *testing.T) {
 		Audience: resolved.Audience, ValidUntil: time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond),
 	}}
 	risk := liveReviewerPermitRisk{value: issuer.RiskEvidence{
-		Binding: issuer.ReviewBinding(binding), Revision: base.value.RiskRevision,
-		Status: issuer.RiskAllowed, ValidUntil: base.value.ValidUntil,
+		Binding: issuer.ReviewBinding(binding), DecisionID: "fixture-risk-decision-1",
+		Revision: base.value.RiskRevision, PolicyDigest: strings.Repeat("a", 64),
+		EvidenceDigest: strings.Repeat("b", 64), RevocationEpoch: 1,
+		Status: issuer.RiskAllowed, IssuedAt: time.Now().UTC().Add(-time.Minute),
+		ValidUntil: base.value.ValidUntil,
 	}}
 	reviewBound, err := issuer.NewReviewBoundAuthority(base, reader, risk, time.Now)
 	if err != nil {

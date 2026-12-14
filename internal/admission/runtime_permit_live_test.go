@@ -138,7 +138,11 @@ func liveRuntimePermitPreflight(t *testing.T, ctx context.Context, required func
 		CapabilityID: resolved.Capability.ID, CapabilityVersion: resolved.Capability.Version, CapabilityContractSHA256: resolved.Capability.ContractSHA256,
 		ActionHash: hash, ToolBindingDigest: resolved.ToolBindingDigest, PolicyVersion: resolved.PolicyVersion, Audience: resolved.Audience, ValidUntil: expiry,
 	}}
-	risk := liveReviewerPermitRisk{value: issuer.RiskEvidence{Binding: issuer.ReviewBinding(binding), Revision: base.value.RiskRevision, Status: issuer.RiskAllowed, ValidUntil: expiry}}
+	risk := liveReviewerPermitRisk{value: issuer.RiskEvidence{
+		Binding: issuer.ReviewBinding(binding), DecisionID: "fixture-risk-decision-1", Revision: base.value.RiskRevision,
+		PolicyDigest: strings.Repeat("a", 64), EvidenceDigest: strings.Repeat("b", 64),
+		RevocationEpoch: 1, Status: issuer.RiskAllowed, IssuedAt: time.Now().UTC().Add(-time.Minute), ValidUntil: expiry,
+	}}
 	reviewBound, err := issuer.NewReviewBoundAuthority(base, reader, risk, time.Now)
 	if err != nil {
 		t.Fatal(err)
