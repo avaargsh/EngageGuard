@@ -3,7 +3,8 @@ name: Go EngageGuard action tests
 on:
   pull_request:
   push:
-    branches: ['main', 'feature/**', 'fix/**']
+    # Pull requests already validate feature/fix branches; keep push CI for main only.
+    branches: ['main']
   workflow_dispatch:
 
 permissions:
@@ -15,7 +16,7 @@ env:
 
 concurrency:
   # Preserve every main verification run, including pending runs.
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
 
 jobs:
