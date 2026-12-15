@@ -89,7 +89,7 @@ patch("decision", decision_path, "e98fc4693858f7c2960d00ef58b895f770141870", [
 
 # Mount already-implemented owner candidate constructors only in the disposable test process.
 
-patch("acp", "cmd/acp-authority-api/main.go", "338a38f7c7431c2d7bdbfbf717b11546d35d80fd", [
+patch("acp", "cmd/acp-authority-api/main.go", "927aaeb717eaab59e3801192b351968d0ef2ef5c", [
     ("\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler", "\t\t\treviewGuard, err := authorityhttp.NewGuardReviewCapabilityCandidateHandler(repo, publisher, c.guardPeer, c.tenant)\n\t\t\tif err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler"),
     ("\t\t\tmux.Handle(authorityhttp.GuardCapabilityPath, readOnlyGuard)", "\t\t\tmux.Handle(authorityhttp.GuardCapabilityPath, readOnlyGuard)\n\t\t\tmux.Handle(authorityhttp.GuardReviewCapabilityPath, reviewGuard)"),
     ("\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler", "\t\t\tboundReviewGuard, err := authorityhttp.NewGuardBoundReviewCapabilityCandidateHandler(repo, publisher, c.guardPeer, c.tenant)\n\t\t\tif err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler"),
@@ -98,7 +98,7 @@ patch("acp", "cmd/acp-authority-api/main.go", "338a38f7c7431c2d7bdbfbf717b11546d
 
 # Provision explicit test-only signed bindings; this is not an executor registry.
 
-patch("acp", "internal/runtimeinspect/live_execution_authority_test.go", "b9f662e4db564657855c2da0b1e1a65709faaeea", [
+patch("acp", "internal/runtimeinspect/live_execution_authority_test.go", "6789c40e24e53885334e65360f70720e6f6a318d", [
     ("SchemaVersion: \"acp.release-publication.v1\", TenantID: target.TenantID", "SchemaVersion: \"acp.release-publication.v2\", TenantID: target.TenantID"),
     ("\t\t\tEffectClass:  \"read_only\", Idempotency: \"safe\", TenantScoped: true,\n\t\t})", "\t\t\tEffectClass:  \"read_only\", Idempotency: \"safe\", TenantScoped: true,\n\t\t})\n\t\tconfig.ToolBindings = append(config.ToolBindings, authorityhttp.ReleaseToolBinding{\n\t\t\tSchemaVersion: \"acp.tool-binding.v1\", CapabilityID: id, CapabilityVersion: \"1.0.0\",\n\t\t\tToolID: \"fixture-\"+id, ToolVersion: \"1.0.0\", Audience: \"fixture-sre-executor\",\n\t\t})"),
 ])
