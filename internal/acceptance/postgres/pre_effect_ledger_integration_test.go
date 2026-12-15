@@ -118,7 +118,7 @@ func TestPreEffectInspectionRejectsPostMigrationTemporaryLedgerShadows(t *testin
 // with matching Intent/Audit, a later pre-effect read must sample DB time and
 // reject it. No provider or external effect is involved.
 func TestPreEffectLedgerRejectsExpiredClaimAfterEarlyV12ConstraintEvaluation(t *testing.T) {
-	store, resolved, permitID := seededWorkspacePermitWithExpiry(t, time.Now().Add(3*time.Second))
+	store, resolved, permitID := seededWorkspacePermitWithTTL(t, 8*time.Second)
 	ctx := context.Background()
 	hash, err := action.Hash(resolved)
 	if err != nil {
@@ -132,11 +132,15 @@ func TestPreEffectLedgerRejectsExpiredClaimAfterEarlyV12ConstraintEvaluation(t *
 	if _, err := tx.ExecContext(ctx, "SET CONSTRAINTS guard_permit_claim_expiry_v12 IMMEDIATE"); err != nil {
 		t.Fatal("v12 expiry constraint cannot be forced immediate:", err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE guard_permits
+	result, err := tx.ExecContext(ctx, `UPDATE guard_permits
 		SET state='CLAIMED', claimed_at=clock_timestamp()
 		WHERE tenant_id=$1 AND permit_id=$2::uuid AND state='ISSUED'
-		  AND expires_at>clock_timestamp()`, resolved.TenantID, permitID); err != nil {
+		  AND expires_at>clock_timestamp()`, resolved.TenantID, permitID)
+	if err != nil {
 		t.Fatal("pre-expiry claim update:", err)
+	}
+	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+		t.Fatalf("fixture must claim exactly one unexpired Permit: rows=%d err=%v", affected, err)
 	}
 	var attemptID string
 	if err := tx.QueryRowContext(ctx, `INSERT INTO guard_operation_intents
@@ -152,7 +156,15 @@ func TestPreEffectLedgerRejectsExpiredClaimAfterEarlyV12ConstraintEvaluation(t *
 		resolved.TenantID, resolved.OperationID, permitID, attemptID, hash); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.ExecContext(ctx, "SELECT pg_sleep(3.6)"); err != nil {
+	var active bool
+	if err := tx.QueryRowContext(ctx,
+		"SELECT state='CLAIMED' AND expires_at > clock_timestamp() FROM guard_permits WHERE permit_id=$1::uuid",
+		permitID).Scan(&active); err != nil || !active {
+		t.Fatalf("fixture must establish causal evidence before expiry: active=%t err=%v", active, err)
+	}
+	// Wait for the actual stored deadline, not a fixed client-side delay.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM expires_at-clock_timestamp()))::double precision + 0.1)
+		FROM guard_permits WHERE permit_id=$1::uuid`, permitID); err != nil {
 		t.Fatal(err)
 	}
 	var expired bool
