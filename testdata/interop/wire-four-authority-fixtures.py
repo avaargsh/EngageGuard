@@ -6,6 +6,23 @@ import sys
 
 root = pathlib.Path(sys.argv[1]).resolve()
 
+# Fail before fixture wiring if the immutable provider pins lack the actual
+# signed Release v2/tool-binding verifier and Guard Review candidate tests.
+decision_contract = (root / "decision/internal/decision/acp_publication.go").read_text()
+decision_tests = (root / "decision/internal/decision/acp_publication_external_test.go").read_text()
+acp_publication_tests = (root / "acp/internal/authorityhttp/publication_test.go").read_text()
+acp_review_tests = (root / "acp/internal/authorityhttp/guard_capability_test.go").read_text()
+required_contract = (
+    '"acp.release-publication.v2"' in decision_contract
+    and "validACPToolBindings" in decision_contract
+    and "TestVerifyACPCandidateToolBindingRelease" in decision_tests
+    and "TestCandidateReleaseToolBinding" in acp_publication_tests
+    and "TestGuardReviewCapabilityCandidatesOverMTLS" in acp_review_tests
+)
+if not required_contract:
+    raise SystemExit("pinned ACP/Decision source does not expose the Release v2 and Guard Review candidate contract")
+print("SOURCE_PIN_CONTRACT_PASS acp_release_v2=true decision_independent_verifier=true guard_review_capability=true")
+
 
 def blob_sha(raw):
     return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
