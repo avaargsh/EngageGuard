@@ -87,14 +87,8 @@ patch("decision", decision_path, "e98fc4693858f7c2960d00ef58b895f770141870", [
 ])
 
 
-# Mount already-implemented owner candidate constructors only in the disposable test process.
-
-patch("acp", "cmd/acp-authority-api/main.go", "927aaeb717eaab59e3801192b351968d0ef2ef5c", [
-    ("\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler", "\t\t\treviewGuard, err := authorityhttp.NewGuardReviewCapabilityCandidateHandler(repo, publisher, c.guardPeer, c.tenant)\n\t\t\tif err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler"),
-    ("\t\t\tmux.Handle(authorityhttp.GuardCapabilityPath, readOnlyGuard)", "\t\t\tmux.Handle(authorityhttp.GuardCapabilityPath, readOnlyGuard)\n\t\t\tmux.Handle(authorityhttp.GuardReviewCapabilityPath, reviewGuard)"),
-    ("\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler", "\t\t\tboundReviewGuard, err := authorityhttp.NewGuardBoundReviewCapabilityCandidateHandler(repo, publisher, c.guardPeer, c.tenant)\n\t\t\tif err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tprotectedGuard, err := authorityhttp.NewGuardProtectedWorkspaceHandler"),
-    ("\t\t\tmux.Handle(authorityhttp.GuardReviewCapabilityPath, reviewGuard)", "\t\t\tmux.Handle(authorityhttp.GuardReviewCapabilityPath, reviewGuard)\n\t\t\tmux.Handle(authorityhttp.GuardBoundReviewCapabilityPath, boundReviewGuard)"),
-])
+# Current ACP exposes reviewer permission and action evidence separately.
+# Do not synthesize removed ReviewCapability endpoints in the disposable test process.
 
 # Provision explicit test-only signed bindings; this is not an executor registry.
 
