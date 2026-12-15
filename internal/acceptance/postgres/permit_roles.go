@@ -150,12 +150,22 @@ func VerifyPermitRoleSeparation(
 		{issuerRole, "guard_permits", "", "UPDATE", false},
 		{issuerRole, "guard_permits", "", "DELETE", false},
 		{issuerRole, "guard_permits", "", "TRUNCATE", false},
+		{issuerRole, "guard_permit_authority_evidence", "", "SELECT", true},
+		{issuerRole, "guard_permit_authority_evidence", "", "INSERT", true},
+		{issuerRole, "guard_permit_authority_evidence", "", "UPDATE", false},
+		{issuerRole, "guard_permit_authority_evidence", "", "DELETE", false},
+		{issuerRole, "guard_permit_authority_evidence", "", "TRUNCATE", false},
 		{issuerRole, "guard_operation_intents", "", "INSERT", false},
 		{issuerRole, "guard_execution_audit", "", "INSERT", false},
 		{claimerRole, "guard_permits", "", "SELECT", true},
 		{claimerRole, "guard_permits", "", "INSERT", false},
 		{claimerRole, "guard_permits", "", "DELETE", false},
 		{claimerRole, "guard_permits", "", "TRUNCATE", false},
+		{claimerRole, "guard_permit_authority_evidence", "", "SELECT", true},
+		{claimerRole, "guard_permit_authority_evidence", "", "INSERT", false},
+		{claimerRole, "guard_permit_authority_evidence", "", "UPDATE", false},
+		{claimerRole, "guard_permit_authority_evidence", "", "DELETE", false},
+		{claimerRole, "guard_permit_authority_evidence", "", "TRUNCATE", false},
 		{claimerRole, "guard_operation_intents", "", "INSERT", true},
 		{claimerRole, "guard_execution_audit", "", "INSERT", true},
 		{claimerRole, "guard_operation_intents", "", "DELETE", false},
@@ -188,6 +198,7 @@ func VerifyPermitRoleSeparation(
 			"guard_schema_migrations",
 			"guard_operation_unknown_events",
 			"guard_permit_revocations",
+			"guard_provider_observations",
 		} {
 			sourceRead := role == issuerRole &&
 				(table == "guard_action_operations" || table == "guard_accepted_submission_snapshots")
@@ -204,6 +215,32 @@ func VerifyPermitRoleSeparation(
 		for _, role := range []string{issuerRole, claimerRole} {
 			for _, privilege := range []string{"UPDATE", "DELETE", "TRUNCATE"} {
 				probes = append(probes, probe{role, table, "", privilege, false})
+			}
+		}
+	}
+	// The original identity ledger is a forward-only candidate. Preserve v19
+	// deployments without this relation, but never grant Permit roles access
+	// merely because the new ledger has been installed.
+	var originalIdentityPresent bool
+	err = conn.QueryRowContext(ctx, `
+		SELECT pg_catalog.to_regclass(pg_catalog.format('%I.guard_original_runtime_identities',$1::text)) IS NOT NULL
+	`, trustedSchema).Scan(&originalIdentityPresent)
+	if err != nil {
+		return unsafe("inspect original identity ledger", err)
+	}
+	if originalIdentityPresent {
+		for _, role := range []string{issuerRole, claimerRole} {
+			for _, privilege := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "TRIGGER"} {
+				probes = append(probes, probe{role, "guard_original_runtime_identities", "", privilege, false})
+			}
+			var references bool
+			err = conn.QueryRowContext(ctx, `
+				SELECT pg_catalog.has_any_column_privilege($1::name,
+				    pg_catalog.to_regclass(pg_catalog.format('%I.guard_original_runtime_identities',$2::text)),
+				    'REFERENCES')
+			`, role, trustedSchema).Scan(&references)
+			if err != nil || references {
+				return unsafe("Permit role references original identity ledger", err)
 			}
 		}
 	}

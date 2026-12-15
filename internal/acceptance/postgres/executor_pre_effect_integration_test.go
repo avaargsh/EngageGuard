@@ -10,6 +10,8 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
@@ -46,7 +48,7 @@ func (a *mutatingCurrentAuthority) VerifyCurrent(_ context.Context, _, _, _ stri
 	return nil
 }
 
-func signedExecutorTestPeer(t *testing.T) (*x509.Certificate, *tls.ConnectionState) {
+func signedExecutorTestIdentity(t *testing.T) (*x509.Certificate, tls.Certificate) {
 	t.Helper()
 	now := time.Now()
 	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -86,7 +88,13 @@ func signedExecutorTestPeer(t *testing.T) (*x509.Certificate, *tls.ConnectionSta
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf, err := x509.ParseCertificate(leafDER)
+	return root, tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}
+}
+
+func signedExecutorTestPeer(t *testing.T) (*x509.Certificate, *tls.ConnectionState) {
+	t.Helper()
+	root, identity := signedExecutorTestIdentity(t)
+	leaf, err := x509.ParseCertificate(identity.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +109,77 @@ func signedExecutorTestPeer(t *testing.T) (*x509.Certificate, *tls.ConnectionSta
 	return root, &tls.ConnectionState{
 		HandshakeComplete: true, Version: tls.VersionTLS13,
 		PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: chains,
+	}
+}
+
+// Exercise a real loopback TLS 1.3 connection. The test-only handler runs
+// the gate on the transport's actual verified ConnectionState, never on
+// synthetic headers or a caller-supplied certificate structure.
+func executorNetworkGateCheck(t *testing.T, ctx context.Context, root *x509.Certificate, identity tls.Certificate, check func(*tls.ConnectionState) error) error {
+	t.Helper()
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	outcome := make(chan error, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || !r.TLS.HandshakeComplete || len(r.TLS.VerifiedChains) == 0 {
+			outcome <- errors.New("missing verified TLS 1.3 peer")
+		} else {
+			outcome <- check(r.TLS)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		MaxVersion: tls.VersionTLS13,
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  roots,
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	defer transport.CloseIdleConnections()
+	transport.TLSClientConfig.MinVersion = tls.VersionTLS13
+	transport.TLSClientConfig.MaxVersion = tls.VersionTLS13
+	client := &http.Client{Transport: transport}
+	request := func() (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		return client.Do(req)
+	}
+	// A client without a certificate must fail at the transport boundary,
+	// before the test handler can reach any live authority or ledger.
+	if response, err := request(); err == nil {
+		response.Body.Close()
+		t.Fatal("mTLS endpoint accepted a client without a certificate")
+	}
+	select {
+	case <-outcome:
+		t.Fatal("unauthenticated request reached the gate handler")
+	default:
+	}
+
+	// Use a fresh transport rather than changing a TLS config in use.
+	authenticated := transport.Clone()
+	authenticated.TLSClientConfig.Certificates = []tls.Certificate{identity}
+	defer authenticated.CloseIdleConnections()
+	client.Transport = authenticated
+	response, err := request()
+	if err != nil {
+		t.Fatalf("authenticated TLS 1.3 request: %v", err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusNoContent || response.TLS == nil || response.TLS.Version != tls.VersionTLS13 {
+		t.Fatalf("unexpected test endpoint response: %d", response.StatusCode)
+	}
+	select {
+	case result := <-outcome:
+		return result
+	case <-ctx.Done():
+		t.Fatalf("missing gate result: %v", ctx.Err())
+		return ctx.Err()
 	}
 }
 

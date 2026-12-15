@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/action"
+	"github.com/avaargsh/EngageGuard/internal/issuer"
 )
 
 // ErrPreEffectBlocked means the local Guard ledger cannot support even a
@@ -39,13 +41,66 @@ func (s *Store) InspectPreEffectLedger(
 	if s == nil || s.db == nil || ctx == nil {
 		return ErrPreEffectUnavailable
 	}
-	if !validDispatchUUID(permitID) || !validDispatchUUID(attemptID) ||
-		!validDispatchUUID(resolved.OperationID) ||
-		!tenantIDPattern.MatchString(resolved.TenantID) {
-		return ErrPreEffectBlocked
-	}
 	hash, err := action.Hash(resolved)
 	if err != nil {
+		return ErrPreEffectBlocked
+	}
+	return s.inspectPreEffectLedger(ctx, permitID, attemptID, permitClaimBinding{
+		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
+		ActionHash: hash, ToolBindingDigest: resolved.ToolBindingDigest,
+		Audience: resolved.Audience, PolicyVersion: resolved.PolicyVersion,
+	}, false, nil)
+}
+
+// InspectResolvedPreEffectLedger rechecks the exact ActionRequest v1 claim
+// against the same sampled ledger snapshot, including trusted issuance
+// evidence. It is a necessary local observation, never a dispatch grant.
+func (s *Store) InspectResolvedPreEffectLedger(
+	ctx context.Context, permitID, attemptID string, resolved action.ActionRequest,
+) error {
+	return s.inspectResolvedPreEffectLedger(ctx, permitID, attemptID, resolved, false, nil)
+}
+
+func (s *Store) inspectResolvedPreEffectLedger(
+	ctx context.Context, permitID, attemptID string, resolved action.ActionRequest, requireApproval bool, current *issuer.Authorization,
+) error {
+	if s == nil || s.db == nil || ctx == nil {
+		return ErrPreEffectUnavailable
+	}
+	hash, err := action.ActionHash(resolved)
+	if err != nil {
+		return ErrPreEffectBlocked
+	}
+	if current != nil && !current.MatchesResolvedAction(resolved, time.Now()) {
+		return ErrPreEffectBlocked
+	}
+	var sandboxAttempt string
+	if resolved.Capability.ID == action.SandboxOCIStartCapability {
+		binding, err := resolved.OCIStartBinding()
+		if err != nil {
+			return ErrPreEffectBlocked
+		}
+		sandboxAttempt = binding.RuntimeAttemptID
+	}
+	return s.inspectPreEffectLedger(ctx, permitID, attemptID, permitClaimBinding{
+		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
+		RunID: resolved.RunID, RuntimeAttemptID: sandboxAttempt, DecisionID: resolved.DecisionID,
+		PlanID: resolved.PlanID, PlanHash: resolved.PlanHash, StepID: resolved.StepID,
+		CapabilityID: resolved.Capability.ID, CapabilityVersion: resolved.Capability.Version,
+		CapabilityContractSHA256: resolved.Capability.ContractSHA256,
+		ResourceRef:              resolved.ResourceRef,
+		ActionHash:               hash, ToolBindingDigest: resolved.ToolBindingDigest,
+		Audience: resolved.Audience, PolicyVersion: resolved.PolicyVersion,
+		RequireActionRequestV1: true,
+	}, requireApproval, current)
+}
+
+func (s *Store) inspectPreEffectLedger(
+	ctx context.Context, permitID, attemptID string, binding permitClaimBinding, requireApproval bool, current *issuer.Authorization,
+) error {
+	if !validDispatchUUID(permitID) || !validDispatchUUID(attemptID) ||
+		!validDispatchUUID(binding.OperationID) ||
+		!tenantIDPattern.MatchString(binding.TenantID) {
 		return ErrPreEffectBlocked
 	}
 
@@ -59,6 +114,57 @@ func (s *Store) InspectPreEffectLedger(
 		return fmt.Errorf("%w: runtime Guard ledger identity: %w", ErrPreEffectUnavailable, err)
 	}
 	defer tx.Rollback()
+
+	args := []any{binding.TenantID, binding.OperationID, permitID, attemptID,
+		binding.ActionHash, binding.ToolBindingDigest, binding.Audience, binding.PolicyVersion}
+	// The legacy path retains its historical query. For v1, attest the
+	// trusted evidence schema and require the exact issuance row within
+	// the very same SQL statement as Permit, Intent and Audit.
+	authorityClause := ""
+	if binding.RequireActionRequestV1 {
+		if err := verifyPermitAuthorityEvidence(ctx, tx); err != nil {
+			return fmt.Errorf("%w: trusted issuance evidence: %w", ErrPreEffectUnavailable, err)
+		}
+		authorityClause = `
+		  AND EXISTS (
+			  SELECT 1 FROM guard_permit_authority_evidence e
+			  WHERE e.tenant_id=p.tenant_id AND e.operation_id=p.operation_id
+			    AND e.permit_id=p.permit_id AND e.action_hash=p.action_hash
+			    AND e.binding_digest=p.binding_digest AND e.audience=p.audience
+			    AND e.policy_version=p.policy_version AND e.issued_by=p.issued_by
+			    AND e.issued_at=p.issued_at AND e.expires_at=p.expires_at
+			    AND e.run_id=$9 AND e.decision_id=$10 AND e.plan_id=$11
+			    AND e.plan_hash=$12 AND e.step_id=$13 AND e.capability_id=$14
+			    AND e.capability_version=$15 AND e.capability_contract_sha256=$16
+			    AND e.resource_ref=$17
+			    AND ($18::text='' OR e.runtime_attempt_id=$18)`
+		if current != nil {
+			// Compare the independently observed current authority to immutable
+			// issuance evidence within the same statement and database clock.
+			authorityClause += `
+			    AND e.runtime_attempt_id=$19 AND e.turn_id=$20
+			    AND e.approval_ref=$21 AND e.risk_revision=$22
+			    AND t.at < $23::timestamptz`
+		}
+		authorityClause += `)`
+		args = append(args, binding.RunID, binding.DecisionID, binding.PlanID,
+			binding.PlanHash, binding.StepID, binding.CapabilityID,
+			binding.CapabilityVersion, binding.CapabilityContractSHA256, binding.ResourceRef, binding.RuntimeAttemptID)
+		if current != nil {
+			args = append(args, current.RuntimeAttemptID, current.TurnID, current.ApprovalRef, current.RiskRevision, current.ValidUntil)
+		}
+	}
+
+	approvalClause := ""
+	if requireApproval {
+		if !binding.RequireActionRequestV1 {
+			return ErrPreEffectBlocked
+		}
+		approvalClause, err = s.approvalPreEffectClause(ctx, tx)
+		if err != nil {
+			return err
+		}
+	}
 
 	var complete bool
 	err = tx.QueryRowContext(ctx, `
@@ -94,9 +200,9 @@ func (s *Store) InspectPreEffectLedger(
 				    AND a.action_hash=p.action_hash
 				    AND a.event_type='guard.operation.dispatching.v1'
 			  )
+		`+authorityClause+approvalClause+`
 		)
-	`, resolved.TenantID, resolved.OperationID, permitID, attemptID,
-		hash, resolved.ToolBindingDigest, resolved.Audience, resolved.PolicyVersion).
+	`, args...).
 		Scan(&complete)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
