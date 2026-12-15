@@ -7,6 +7,7 @@ import (
 
 	"github.com/avaargsh/EngageGuard/internal/action"
 	"github.com/avaargsh/EngageGuard/internal/approval"
+	"github.com/avaargsh/EngageGuard/internal/issuer"
 )
 
 // ApprovalBoundPreEffectLedger is the strict, approval-aware ledger adapter
@@ -27,7 +28,17 @@ func (l *ApprovalBoundPreEffectLedger) InspectResolvedPreEffectLedger(ctx contex
 	if l == nil || l.store == nil {
 		return ErrPreEffectUnavailable
 	}
-	return l.store.inspectResolvedPreEffectLedger(ctx, permitID, attemptID, resolved, true)
+	return l.store.inspectResolvedPreEffectLedger(ctx, permitID, attemptID, resolved, true, nil)
+}
+
+// InspectResolvedPreEffectAuthority is the strict resolved gate port. Compare
+// the actual live observation with the claimed Permit and its immutable issue
+// evidence on the same attested PostgreSQL snapshot as approval, intent and audit.
+func (l *ApprovalBoundPreEffectLedger) InspectResolvedPreEffectAuthority(ctx context.Context, permitID, attemptID string, resolved action.ActionRequest, current issuer.Authorization) error {
+	if l == nil || l.store == nil {
+		return ErrPreEffectUnavailable
+	}
+	return l.store.inspectResolvedPreEffectLedger(ctx, permitID, attemptID, resolved, true, &current)
 }
 
 // The approval predicate joins only the immutable issuance reference, never a

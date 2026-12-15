@@ -28,6 +28,12 @@ func isolatedBoundAdmissionPostgres(t *testing.T) (string, string, string, *sql.
 
 func isolatedBoundAdmissionPostgresWithConfig(t *testing.T) (string, string, string, *sql.DB, *sql.DB, *sql.DB, *pgx.ConnConfig) {
 	t.Helper()
+	schema, writerRole, readerRole, admin, writer, reader, writerConfig, _ := isolatedBoundAdmissionPostgresWithConfigs(t)
+	return schema, writerRole, readerRole, admin, writer, reader, writerConfig
+}
+
+func isolatedBoundAdmissionPostgresWithConfigs(t *testing.T) (string, string, string, *sql.DB, *sql.DB, *sql.DB, *pgx.ConnConfig, *pgx.ConnConfig) {
+	t.Helper()
 	dsn := os.Getenv("GUARD_PG_DSN")
 	if dsn == "" {
 		t.Skip("GUARD_PG_DSN required for live bound admission")
@@ -102,7 +108,7 @@ func isolatedBoundAdmissionPostgresWithConfig(t *testing.T) (string, string, str
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	var writerConfig *pgx.ConnConfig
+	var writerConfig, readerConfig *pgx.ConnConfig
 	login := func(role string) *sql.DB {
 		t.Helper()
 		random := make([]byte, 24)
@@ -116,6 +122,8 @@ func isolatedBoundAdmissionPostgresWithConfig(t *testing.T) (string, string, str
 		roleConfig.User, roleConfig.Password = role, password
 		if role == writerRole {
 			writerConfig = roleConfig.Copy()
+		} else {
+			readerConfig = roleConfig.Copy()
 		}
 		pool := stdlib.OpenDB(*roleConfig)
 		t.Cleanup(func() { _ = pool.Close() })
@@ -132,7 +140,7 @@ func isolatedBoundAdmissionPostgresWithConfig(t *testing.T) (string, string, str
 	}
 	exec("GRANT SELECT ON guard_schema_migrations TO " + writerRole)
 	exec("GRANT INSERT ON guard_outbox_events TO " + writerRole)
-	return schema, writerRole, readerRole, admin, writer, reader, writerConfig
+	return schema, writerRole, readerRole, admin, writer, reader, writerConfig, readerConfig
 }
 
 func TestIsolatedBoundAdmissionPostgresFixture(t *testing.T) {
