@@ -167,6 +167,7 @@ jobs:
           GUARD_EXTERNAL_BOUND_CONTROLLER: '1'
           GUARD_PG_DSN: postgres://postgres:acp-test-only@127.0.0.1:5432/guard_ci?sslmode=disable
           ACP_LIVE_GUARD_CAPABILITY: '1'
+          ACP_LIVE_GUARD_REVIEWER: '1'
           ACP_RUNTIME_GUARD_AUTHORITY_BIN: ${{ runner.temp }}/runtime-guard-authority
           ACP_GUARD_TEST_BIN: ${{ runner.temp }}/live-guard-client
           ACP_LIVE_CONTINUATION: '1'
