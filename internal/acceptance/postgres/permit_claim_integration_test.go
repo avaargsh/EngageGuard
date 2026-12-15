@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"sync"
@@ -18,6 +19,24 @@ func seededWorkspacePermit(t *testing.T) (*Store, action.WorkspaceWrite, string)
 }
 
 func seededWorkspacePermitWithExpiry(t *testing.T, expiresAt time.Time) (*Store, action.WorkspaceWrite, string) {
+	t.Helper()
+	return seededWorkspacePermitWithExpiryFunc(t, func(_ *sql.DB) time.Time { return expiresAt })
+}
+
+// Relative expiry starts after schema migration and acceptance, using the
+// same database clock that enforces the Permit claim deadline.
+func seededWorkspacePermitWithTTL(t *testing.T, ttl time.Duration) (*Store, action.WorkspaceWrite, string) {
+	t.Helper()
+	return seededWorkspacePermitWithExpiryFunc(t, func(db *sql.DB) time.Time {
+		var now time.Time
+		if err := db.QueryRow("SELECT clock_timestamp()").Scan(&now); err != nil {
+			t.Fatal(err)
+		}
+		return now.Add(ttl)
+	})
+}
+
+func seededWorkspacePermitWithExpiryFunc(t *testing.T, expiry func(*sql.DB) time.Time) (*Store, action.WorkspaceWrite, string) {
 	t.Helper()
 	store, db := integrationStore(t)
 	op, created, err := store.Accept(context.Background(), "tenant-a", "key-1", sampleSubmission())
@@ -42,7 +61,7 @@ func seededWorkspacePermitWithExpiry(t *testing.T, expiresAt time.Time) (*Store,
 	if err != nil {
 		t.Fatal(err)
 	}
-	expiresAt = expiresAt.UTC().Truncate(time.Microsecond)
+	expiresAt := expiry(db).UTC().Truncate(time.Microsecond)
 	issuedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
 	if !expiresAt.After(issuedAt) {
 		issuedAt = expiresAt.Add(-time.Hour).Truncate(time.Microsecond)

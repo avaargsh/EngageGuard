@@ -92,6 +92,13 @@ jobs:
           for phase in revoked expired; do
             grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/$phase/risk_denied_before_issue (" "$RUNNER_TEMP/approval-permit.log"
           done
+      - name: Require PostgreSQL Risk Authority mTLS read/revoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$GUARD_PG_DSN"
+          go test -race -count=1 -v ./internal/issuer -run "TestPostgresRiskAuthorityMTLSReadAndRevoke" | tee "$RUNNER_TEMP/risk-authority-mtls.log"
+          grep -F -- "RISK_AUTHORITY_POSTGRES_MTLS_READ_REVOKE_PASS" "$RUNNER_TEMP/risk-authority-mtls.log"
       - name: Require reviewer action evidence postflight freshness
         shell: bash
         run: |
