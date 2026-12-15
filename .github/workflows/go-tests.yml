@@ -52,6 +52,8 @@ jobs:
       - run: go mod tidy -diff
       - run: go test -race -count=1 ./...
       - run: go vet ./...
+      - name: Run Makefile vet and test
+        run: make vet && make test
       - name: Scan Go source and tests for known vulnerabilities
         env:
           GOBIN: ${{ runner.temp }}/guard-scan-tools
