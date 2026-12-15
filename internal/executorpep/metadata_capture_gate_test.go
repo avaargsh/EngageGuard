@@ -13,15 +13,18 @@ import (
 func TestMetadataCaptureResolvedGate(t *testing.T) {
 	ca := issueTestCA(t)
 	peer := verifiedPeer(t, ca, goodExecutorID)
-	binding := Binding{ExecutorSPIFFEID: goodExecutorID, TenantID: "tenant-a", Audience: "data-agent", ClientRoot: ca.cert}
 	a := resolvedActionFixture()
+	binding := ResolvedBinding{
+		Binding:           Binding{ExecutorSPIFFEID: goodExecutorID, TenantID: "tenant-a", Audience: "data-agent", ClientRoot: ca.cert},
+		ToolBindingDigest: a.ToolBindingDigest,
+	}
 	a.Capability.ID = "data.metadata.lineage.capture"
 	a.Capability.Version = "0.1.0"
 	a.Audience = binding.Audience
 	a.ResourceRef = "datahub-source." + strings.Repeat("a", 64)
 	a.Arguments = []byte(`{"dataset_urn":"urn:li:dataset:(urn:li:dataPlatform:postgres,finance.finance.sales,PROD)","snapshot_digest":"sha256:` + strings.Repeat("b", 64) + `","candidate_digest":"sha256:` + strings.Repeat("c", 64) + `","enrollment_digest":"sha256:` + strings.Repeat("d", 64) + `"}`)
-	s := &resolvedSources{}
-	g, err := NewResolvedGate(binding, s, s)
+	s := &resolvedSources{expected: expectedExecutorCredential(ca.cert.Raw, peer.PeerCertificates[0].Raw)}
+	g, err := NewResolvedGate(binding, s, s, activeCredentialFixture{})
 	if err != nil {
 		t.Fatal(err)
 	}

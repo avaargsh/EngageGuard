@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/action"
+	"github.com/avaargsh/EngageGuard/internal/issuer"
 )
 
 // ErrPreEffectBlocked means the local Guard ledger cannot support even a
@@ -47,7 +49,7 @@ func (s *Store) InspectPreEffectLedger(
 		TenantID: resolved.TenantID, OperationID: resolved.OperationID,
 		ActionHash: hash, ToolBindingDigest: resolved.ToolBindingDigest,
 		Audience: resolved.Audience, PolicyVersion: resolved.PolicyVersion,
-	}, false)
+	}, false, nil)
 }
 
 // InspectResolvedPreEffectLedger rechecks the exact ActionRequest v1 claim
@@ -56,17 +58,20 @@ func (s *Store) InspectPreEffectLedger(
 func (s *Store) InspectResolvedPreEffectLedger(
 	ctx context.Context, permitID, attemptID string, resolved action.ActionRequest,
 ) error {
-	return s.inspectResolvedPreEffectLedger(ctx, permitID, attemptID, resolved, false)
+	return s.inspectResolvedPreEffectLedger(ctx, permitID, attemptID, resolved, false, nil)
 }
 
 func (s *Store) inspectResolvedPreEffectLedger(
-	ctx context.Context, permitID, attemptID string, resolved action.ActionRequest, requireApproval bool,
+	ctx context.Context, permitID, attemptID string, resolved action.ActionRequest, requireApproval bool, current *issuer.Authorization,
 ) error {
 	if s == nil || s.db == nil || ctx == nil {
 		return ErrPreEffectUnavailable
 	}
 	hash, err := action.ActionHash(resolved)
 	if err != nil {
+		return ErrPreEffectBlocked
+	}
+	if current != nil && !current.MatchesResolvedAction(resolved, time.Now()) {
 		return ErrPreEffectBlocked
 	}
 	var sandboxAttempt string
@@ -87,11 +92,11 @@ func (s *Store) inspectResolvedPreEffectLedger(
 		ActionHash:               hash, ToolBindingDigest: resolved.ToolBindingDigest,
 		Audience: resolved.Audience, PolicyVersion: resolved.PolicyVersion,
 		RequireActionRequestV1: true,
-	}, requireApproval)
+	}, requireApproval, current)
 }
 
 func (s *Store) inspectPreEffectLedger(
-	ctx context.Context, permitID, attemptID string, binding permitClaimBinding, requireApproval bool,
+	ctx context.Context, permitID, attemptID string, binding permitClaimBinding, requireApproval bool, current *issuer.Authorization,
 ) error {
 	if !validDispatchUUID(permitID) || !validDispatchUUID(attemptID) ||
 		!validDispatchUUID(binding.OperationID) ||
@@ -132,11 +137,22 @@ func (s *Store) inspectPreEffectLedger(
 			    AND e.plan_hash=$12 AND e.step_id=$13 AND e.capability_id=$14
 			    AND e.capability_version=$15 AND e.capability_contract_sha256=$16
 			    AND e.resource_ref=$17
-			    AND ($18::text='' OR e.runtime_attempt_id=$18)
-		  )`
+			    AND ($18::text='' OR e.runtime_attempt_id=$18)`
+		if current != nil {
+			// Compare the independently observed current authority to immutable
+			// issuance evidence within the same statement and database clock.
+			authorityClause += `
+			    AND e.runtime_attempt_id=$19 AND e.turn_id=$20
+			    AND e.approval_ref=$21 AND e.risk_revision=$22
+			    AND t.at < $23::timestamptz`
+		}
+		authorityClause += `)`
 		args = append(args, binding.RunID, binding.DecisionID, binding.PlanID,
 			binding.PlanHash, binding.StepID, binding.CapabilityID,
 			binding.CapabilityVersion, binding.CapabilityContractSHA256, binding.ResourceRef, binding.RuntimeAttemptID)
+		if current != nil {
+			args = append(args, current.RuntimeAttemptID, current.TurnID, current.ApprovalRef, current.RiskRevision, current.ValidUntil)
+		}
 	}
 
 	approvalClause := ""
