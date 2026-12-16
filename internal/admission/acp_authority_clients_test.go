@@ -3,11 +3,13 @@ package admission
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -868,4 +870,85 @@ func TestACPProtectedComputeCandidateWireObservation(t *testing.T) {
 	if err := observeComputeCandidateFixture(context.Background(), base, expected); err != nil {
 		t.Fatalf("restored observation: %v", err)
 	}
+}
+
+// TestExternalACPProtectedComputeCandidateObservation consumes the actual ACP
+// candidate listener in a separate process. It is opt-in and does not issue a
+// Permit or authorize an effect. The driver supplies disposable credentials.
+func TestExternalACPProtectedComputeCandidateObservation(t *testing.T) {
+	if os.Getenv("GUARD_COMPUTE_OBSERVATION_ORIGIN") == "" {
+		t.Skip("external ACP protected compute observation only")
+	}
+	required := func(name string) string {
+		t.Helper()
+		value := os.Getenv(name)
+		if value == "" {
+			t.Fatalf("missing external observation fixture: %s", name)
+		}
+		return value
+	}
+	roots := x509.NewCertPool()
+	rootPEM, err := os.ReadFile(required("GUARD_COMPUTE_OBSERVATION_ROOTS"))
+	if err != nil || !roots.AppendCertsFromPEM(rootPEM) {
+		t.Fatal("invalid fixture roots")
+	}
+	credential, err := tls.LoadX509KeyPair(
+		required("GUARD_COMPUTE_OBSERVATION_CERT"),
+		required("GUARD_COMPUTE_OBSERVATION_KEY"),
+	)
+	if err != nil {
+		t.Fatal("invalid fixture credential")
+	}
+	raw, err := os.ReadFile(required("GUARD_COMPUTE_OBSERVATION_EXPECTED"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expected candidateComputeObservationReceiptFixture
+	if err := decodeCanonicalACPReceipt(raw, &expected); err != nil {
+		t.Fatalf("invalid expected observation: %v", err)
+	}
+	if expected.SchemaVersion != candidateComputeObservationSchema ||
+		expected.Status != "OBSERVED" || expected.TenantID == "" ||
+		expected.ProjectID == "" {
+		t.Fatal("invalid expected observation binding")
+	}
+	phase := required("GUARD_COMPUTE_OBSERVATION_PHASE")
+	result := required("GUARD_COMPUTE_OBSERVATION_RESULT")
+	var want error
+	switch phase {
+	case "observed", "restored":
+		if result != "observed" {
+			t.Fatal("unexpected positive phase expectation")
+		}
+	case "revoked":
+		if result != "denied" {
+			t.Fatal("unexpected revocation expectation")
+		}
+		want = ErrForbidden
+	case "wrong_peer":
+		if result != "unavailable" {
+			t.Fatal("unexpected peer expectation")
+		}
+		want = ErrAuthorityUnavailable
+	default:
+		t.Fatalf("unknown phase %q", phase)
+	}
+	base, err := newACPPinnedHTTPClient(
+		required("GUARD_COMPUTE_OBSERVATION_ORIGIN"),
+		required("GUARD_COMPUTE_OBSERVATION_PEER"),
+		expected.TenantID, roots, credential,
+	)
+	if err != nil {
+		t.Fatalf("construct pinned observation client: %v", err)
+	}
+	defer base.closeIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := observeComputeCandidateFixture(ctx, base, expected); !errors.Is(err, want) {
+		t.Fatalf("phase %s: observation result=%v want=%v", phase, err, want)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("observation deadline exceeded")
+	}
+	t.Logf("GUARD_ACP_COMPUTE_OBSERVATION_PASS phase=%s result=%s", phase, result)
 }
