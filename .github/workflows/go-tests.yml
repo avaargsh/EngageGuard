@@ -311,6 +311,59 @@ jobs:
           grep -F 'GUARD_ORIGINAL_IDENTITY_PERMIT_ACL_CANDIDATE_PASS' "$RUNNER_TEMP/original-identity-permit-acl.log"
           if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-identity-permit-acl.log"; then exit 1; fi
 
+  protected-compute-interop:
+    name: Pinned CCP protected compute candidate interop (non-production)
+    runs-on: ubuntu-latest
+    env:
+      CCP_HEAD: 4fee0bb807c641091f5f238c852832ef905f12d6
+      GUARD_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: avaargsh/compute-control-panel
+          ref: 4fee0bb807c641091f5f238c852832ef905f12d6
+          path: ccp-interop
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: guard-interop
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Produce exact CCP candidate vectors
+        working-directory: ccp-interop
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CCP_HEAD"
+          test "$(go env GOVERSION)" = "go1.27.5"
+          export CCP_COMPUTE_INTEROP_OUTPUT="$RUNNER_TEMP/ccp-compute-interop.json"
+          rm -f "$CCP_COMPUTE_INTEROP_OUTPUT"
+          go test -race -count=1 -v ./internal/httpapi -run '^TestProtectedComputeInteropProducer$' | tee "$RUNNER_TEMP/ccp-compute-interop.log"
+          grep -F -- '--- PASS: TestProtectedComputeInteropProducer (' "$RUNNER_TEMP/ccp-compute-interop.log"
+          test -s "$CCP_COMPUTE_INTEROP_OUTPUT"
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Compare exact Guard candidate with CCP producer
+        working-directory: guard-interop
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GUARD_HEAD"
+          test "$(go env GOVERSION)" = "go1.26.12"
+          export CCP_COMPUTE_INTEROP_OUTPUT="$RUNNER_TEMP/ccp-compute-interop.json"
+          go test -tags computeinterop -race -count=1 -v ./internal/action -run '^TestPinnedCCPComputeInterop$' | tee "$RUNNER_TEMP/guard-compute-interop.log"
+          for kind in CREATE DELETE; do
+            grep -F -- "--- PASS: TestPinnedCCPComputeInterop/$kind (" "$RUNNER_TEMP/guard-compute-interop.log"
+          done
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/ccp-compute-interop.log" "$RUNNER_TEMP/guard-compute-interop.log"; then exit 1; fi
+          echo "PROTECTED_COMPUTE_CANDIDATE_INTEROP_PASS ccp=$CCP_HEAD guard=$GUARD_HEAD vectors=2 production=false permit=false mtls=false"
+
   local-demo:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
