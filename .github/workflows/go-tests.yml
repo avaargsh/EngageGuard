@@ -248,6 +248,21 @@ jobs:
           done
           grep -F 'GUARD_EXECUTOR_CREDENTIAL_REMOTE_READ_CANDIDATE_PASS mtls=real postgres=real registry=fixture reader=select_only challenge=fresh rotation=verified revoked=denied final_drift=denied acl_outage=denied effect=absent production=false' "$log"
           if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
+      - name: Require exact-source digest and committed claim recovery evidence
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          test -n "$GUARD_PG_DSN"
+          log="$RUNNER_TEMP/guard-claim-recovery.log"
+          go test -race -count=1 -v ./internal/action -run '^TestSHA256V1SchemaAndActionBoundaries$' | tee "$log"
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^TestResolvedClaimResponseLossReadOnlyRecovery$' | tee -a "$log"
+          for name in TestSHA256V1SchemaAndActionBoundaries TestResolvedClaimResponseLossReadOnlyRecovery; do
+            grep -F -- "--- PASS: $name (" "$log"
+          done
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
       - name: Require exact-source original identity PostgreSQL candidate evidence
         shell: bash
         env:
