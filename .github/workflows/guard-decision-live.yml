@@ -36,7 +36,7 @@ jobs:
         with:
           repository: avaargsh/agent-control-panel
           path: acp
-          ref: 3995b656cb2934974ad444bb8b91597b82220e66
+          ref: 3d4b4c7bdffbaf6f9411cea949d7c3790a59ad62
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: avaargsh/agent-runtime
-          ref: 18a6cad2792bd11ada7c0331494db2b0bb19a42f
+          ref: 089120e725e62f70643267b4f4311ccbd46a892a
           path: runtime-api
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -65,9 +65,9 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          test "$(git -C acp rev-parse HEAD)" = '3995b656cb2934974ad444bb8b91597b82220e66'
+          test "$(git -C acp rev-parse HEAD)" = '3d4b4c7bdffbaf6f9411cea949d7c3790a59ad62'
           test "$(git -C issuer-fixture rev-parse HEAD)" = '5b0109cbafcf659f2230f7a38fc560b8644332a9'
-          test "$(git -C runtime-api rev-parse HEAD)" = '18a6cad2792bd11ada7c0331494db2b0bb19a42f'
+          test "$(git -C runtime-api rev-parse HEAD)" = '089120e725e62f70643267b4f4311ccbd46a892a'
           test "$(git -C decision rev-parse HEAD)" = 'd7455f60c4b537ca138d88d457235157a6902c6a'
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
           git -C guard rev-parse HEAD
@@ -243,7 +243,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: avaargsh/agent-control-panel
-          ref: 3995b656cb2934974ad444bb8b91597b82220e66
+          ref: 3d4b4c7bdffbaf6f9411cea949d7c3790a59ad62
           path: acp
           persist-credentials: false
       - name: Verify exact ACP and Guard source
@@ -251,7 +251,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git -C acp rev-parse HEAD)" = '3995b656cb2934974ad444bb8b91597b82220e66'
+          test "$(git -C acp rev-parse HEAD)" = '3d4b4c7bdffbaf6f9411cea949d7c3790a59ad62'
           git -C guard rev-parse HEAD
           git -C acp rev-parse HEAD
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
@@ -348,7 +348,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: avaargsh/agent-control-panel
-          ref: 3995b656cb2934974ad444bb8b91597b82220e66
+          ref: 3d4b4c7bdffbaf6f9411cea949d7c3790a59ad62
           path: acp
           persist-credentials: false
       - name: Verify exact interop source pins
@@ -356,7 +356,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           test "$(git -C guard rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git -C acp rev-parse HEAD)" = '3995b656cb2934974ad444bb8b91597b82220e66'
+          test "$(git -C acp rev-parse HEAD)" = '3d4b4c7bdffbaf6f9411cea949d7c3790a59ad62'
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
           go-version: '1.27.5'
