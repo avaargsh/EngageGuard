@@ -24,7 +24,7 @@ func TestCapabilityVersionV1SchemaAndActionBoundaries(t *testing.T) {
 				Capability struct {
 					Properties struct {
 						Version struct {
-							MaxLength int `json:"maxLength"`
+							MaxLength int    `json:"maxLength"`
 							Pattern   string `json:"pattern"`
 						} `json:"version"`
 					} `json:"properties"`
