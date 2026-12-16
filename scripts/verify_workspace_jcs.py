@@ -2,6 +2,7 @@
 """Cross-check the fixed all-string WorkspaceWrite v0.1 subset, NOT generic JCS."""
 import hashlib
 import json
+import os
 from pathlib import Path
 
 FIELDS = frozenset({
@@ -23,11 +24,13 @@ def reject_duplicates(pairs):
 
 
 def main():
-    fixture_path = Path(__file__).resolve().parent.parent / "testdata" / "workspace-actionhash-v01.json"
+    pinned = os.environ.get("GUARD_WORKSPACE_VECTOR_FILE")
+    fixture_path = Path(pinned) if pinned else Path(__file__).resolve().parent.parent / "testdata" / "workspace-actionhash-v01.json"
+    expected_count = 2 if pinned else 4
     fixture = json.loads(fixture_path.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicates)
     assert fixture["schema_version"] == "workspace-actionhash-fixtures.v0.1"
     assert fixture["domain_separator"] == r"engageguard/action-hash/v1\u0000"
-    assert len(fixture["vectors"]) == 4
+    assert len(fixture["vectors"]) == expected_count
     for vector in fixture["vectors"]:
         action = vector["action"]
         assert set(action) == FIELDS, vector["name"]

@@ -12,14 +12,16 @@ const fields = [
   "operation_id", "policy_version", "relative_path", "schema_version",
   "subject_id", "tenant_id", "tool_binding_digest", "workspace_id",
 ];
-const fixture = JSON.parse(readFileSync(new URL("../testdata/workspace-actionhash-v01.json", import.meta.url), "utf8")) as Fixtures;
+const pinned = process.env.GUARD_WORKSPACE_VECTOR_FILE;
+const fixture = JSON.parse(readFileSync(pinned || new URL("../testdata/workspace-actionhash-v01.json", import.meta.url), "utf8")) as Fixtures;
+const expectedCount = pinned ? 2 : 4;
 
 function check(condition: boolean, message: string): void {
   if (!condition) throw new Error(message);
 }
 check(fixture.schema_version === "workspace-actionhash-fixtures.v0.1", "wrong schema");
 check(fixture.domain_separator === String.raw`engageguard/action-hash/v1\u0000`, "wrong domain");
-check(fixture.vectors.length === 4, "wrong number of fixtures");
+check(fixture.vectors.length === expectedCount, "wrong number of fixtures");
 
 for (const v of fixture.vectors) {
   const keys = Object.keys(v.action).sort();

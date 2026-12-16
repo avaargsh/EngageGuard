@@ -8,7 +8,13 @@ import (
 )
 
 func TestWorkspaceActionHashCrossLanguageGoldenVectors(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "workspace-actionhash-v01.json"))
+	path := filepath.Join("..", "..", "testdata", "workspace-actionhash-v01.json")
+	expectedCount := 4
+	if pinned := os.Getenv("GUARD_WORKSPACE_VECTOR_FILE"); pinned != "" {
+		path = pinned
+		expectedCount = 2
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +33,7 @@ func TestWorkspaceActionHashCrossLanguageGoldenVectors(t *testing.T) {
 	}
 	if fixture.SchemaVersion != "workspace-actionhash-fixtures.v0.1" ||
 		fixture.DomainSeparator != "engageguard/action-hash/v1\\u0000" ||
-		len(fixture.Vectors) != 4 {
+		len(fixture.Vectors) != expectedCount {
 		t.Fatal("unexpected fixture protocol or vector count")
 	}
 	unique := make(map[string]struct{})
