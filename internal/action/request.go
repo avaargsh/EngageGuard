@@ -63,6 +63,12 @@ func validActionField(value string) bool {
 	return true
 }
 
+const maxCapabilityVersionBytes = 128
+
+func validActionCapabilityVersion(value string) bool {
+	return len(value) <= maxCapabilityVersionBytes && validActionField(value)
+}
+
 func validSHA256(value string) bool {
 	if len(value) != 64 || value != strings.ToLower(value) {
 		return false
@@ -84,7 +90,7 @@ func (a ActionRequest) Validate() error {
 	if a.SchemaVersion != "action-request.v1" ||
 		!validSHA256(a.PlanHash) ||
 		!validActionField(a.Capability.ID) ||
-		!validActionField(a.Capability.Version) ||
+		!validActionCapabilityVersion(a.Capability.Version) ||
 		!validSHA256(a.Capability.ContractSHA256) ||
 		!validSHA256(a.ToolBindingDigest) {
 		return errors.New("invalid resolved ActionRequest schema or capability binding")
