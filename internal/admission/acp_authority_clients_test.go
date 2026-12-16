@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/action"
 )
@@ -701,5 +702,164 @@ func TestACPBoundReviewCapabilityClientRequiresCompleteBindingWithoutDowngrade(t
 		if err == nil || got != (acpCapabilityObservation{}) || calls.Load() != before+1 {
 			t.Fatalf("unavailable v3 must not fallback: status=%d %+v %v", code, got, err)
 		}
+	}
+}
+
+const candidateComputeObservationPath = "/internal/candidate/v1/guard-protected-compute:observe"
+const candidateComputeObservationSchema = "acp.guard-protected-compute-observation.candidate.v1"
+
+type candidateComputeSelectorFixture struct {
+	RunID             string `json:"run_id"`
+	AgentID           string `json:"agent_id"`
+	ReleaseID         string `json:"agent_release_id"`
+	SessionID         string `json:"session_id"`
+	SubjectID         string `json:"subject_id"`
+	PolicyRevision    string `json:"policy_revision"`
+	CapabilityID      string `json:"capability_id"`
+	Version           string `json:"capability_version"`
+	ResourceRef       string `json:"resource_ref"`
+	ToolBindingDigest string `json:"tool_binding_digest"`
+	Audience          string `json:"audience"`
+}
+
+type candidateComputeObservationRequestFixture struct {
+	SchemaVersion string                          `json:"schema_version"`
+	Selector      candidateComputeSelectorFixture `json:"selector"`
+}
+
+type candidateComputeObservationReceiptFixture struct {
+	SchemaVersion     string                          `json:"schema_version"`
+	Status            string                          `json:"status"`
+	TenantID          string                          `json:"tenant_id"`
+	ProjectID         string                          `json:"project_id"`
+	Selector          candidateComputeSelectorFixture `json:"selector"`
+	ConfigDigest      string                          `json:"config_digest"`
+	ContractSHA256    string                          `json:"contract_sha256"`
+	ReleaseValidUntil time.Time                       `json:"release_valid_until"`
+}
+
+// Test-only independent wire consumer of the ACP candidate at 85a7a34.
+// No challenge or CCP request digest is carried by this wire version.
+// An exact observation is NOT a Permit, an approval or effect authority.
+func observeComputeCandidateFixture(ctx context.Context, base *acpAuthorityHTTPClient, expected candidateComputeObservationReceiptFixture) error {
+	q := candidateComputeObservationRequestFixture{
+		SchemaVersion: candidateComputeObservationSchema,
+		Selector:      expected.Selector,
+	}
+	res, err := base.postJSON(ctx, candidateComputeObservationPath, q)
+	if err != nil {
+		return ErrAuthorityUnavailable
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusForbidden {
+		return ErrForbidden
+	}
+	if res.StatusCode != http.StatusOK {
+		return ErrAuthorityUnavailable
+	}
+	raw, err := readACPReceipt(res)
+	if err != nil {
+		return ErrAuthorityUnavailable
+	}
+	var got candidateComputeObservationReceiptFixture
+	now := time.Now().UTC()
+	if err := decodeCanonicalACPReceipt(raw, &got); err != nil || ctx.Err() != nil ||
+		got.SchemaVersion != candidateComputeObservationSchema || got.Status != "OBSERVED" ||
+		got.TenantID != base.tenant || got.TenantID != expected.TenantID ||
+		got.ProjectID != expected.ProjectID || got.Selector != expected.Selector ||
+		got.ConfigDigest != expected.ConfigDigest || got.ContractSHA256 != expected.ContractSHA256 ||
+		!got.ReleaseValidUntil.Equal(expected.ReleaseValidUntil) ||
+		!got.ReleaseValidUntil.After(now) || got.ReleaseValidUntil.After(now.Add(15*time.Minute)) {
+		return ErrAuthorityUnavailable
+	}
+	return nil
+}
+
+func TestACPProtectedComputeCandidateWireObservation(t *testing.T) {
+	serverCert, roots := safetyServerCert(t, testACPPeer)
+	clientCA, signer, clientRoots := newTestTransportCA(t)
+	credential := newTestTLSLeaf(t, clientCA, signer, true, testGuardPeer)
+	run := acpTestRun()
+	expected := candidateComputeObservationReceiptFixture{
+		SchemaVersion: candidateComputeObservationSchema,
+		Status:        "OBSERVED",
+		TenantID:      testACPTenant,
+		ProjectID:     "project-1",
+		Selector: candidateComputeSelectorFixture{
+			RunID: run.RunID, AgentID: run.AgentID, ReleaseID: run.AgentReleaseID,
+			SessionID: run.SessionID, SubjectID: "subject-1", PolicyRevision: "policy-1",
+			CapabilityID: action.ProposedComputeCreateCapability, Version: "1.0.0",
+			ResourceRef: "agent-runtime/run/" + run.RunID, ToolBindingDigest: strings.Repeat("a", 64),
+			Audience: "compute-control-panel",
+		},
+		ConfigDigest:      "sha256:" + strings.Repeat("b", 64),
+		ContractSHA256:    strings.Repeat("c", 64),
+		ReleaseValidUntil: time.Now().UTC().Truncate(time.Second).Add(5 * time.Minute),
+	}
+	cases := []struct {
+		name   string
+		mutate func(*candidateComputeObservationReceiptFixture)
+		status int
+		want   error
+	}{
+		{"exact", func(*candidateComputeObservationReceiptFixture) {}, http.StatusOK, nil},
+		{"tenant", func(v *candidateComputeObservationReceiptFixture) { v.TenantID = "other" }, http.StatusOK, ErrAuthorityUnavailable},
+		{"project", func(v *candidateComputeObservationReceiptFixture) { v.ProjectID = "other" }, http.StatusOK, ErrAuthorityUnavailable},
+		{"run", func(v *candidateComputeObservationReceiptFixture) { v.Selector.RunID = "other" }, http.StatusOK, ErrAuthorityUnavailable},
+		{"release", func(v *candidateComputeObservationReceiptFixture) { v.Selector.ReleaseID = "other" }, http.StatusOK, ErrAuthorityUnavailable},
+		{"subject", func(v *candidateComputeObservationReceiptFixture) { v.Selector.SubjectID = "other" }, http.StatusOK, ErrAuthorityUnavailable},
+		{"policy", func(v *candidateComputeObservationReceiptFixture) { v.Selector.PolicyRevision = "other" }, http.StatusOK, ErrAuthorityUnavailable},
+		{"capability", func(v *candidateComputeObservationReceiptFixture) { v.Selector.CapabilityID = "other" }, http.StatusOK, ErrAuthorityUnavailable},
+		{"resource", func(v *candidateComputeObservationReceiptFixture) { v.Selector.ResourceRef = "other" }, http.StatusOK, ErrAuthorityUnavailable},
+		{"binding", func(v *candidateComputeObservationReceiptFixture) { v.Selector.ToolBindingDigest = strings.Repeat("d", 64) }, http.StatusOK, ErrAuthorityUnavailable},
+		{"audience", func(v *candidateComputeObservationReceiptFixture) { v.Selector.Audience = "other" }, http.StatusOK, ErrAuthorityUnavailable},
+		{"config", func(v *candidateComputeObservationReceiptFixture) { v.ConfigDigest = "sha256:" + strings.Repeat("d", 64) }, http.StatusOK, ErrAuthorityUnavailable},
+		{"contract", func(v *candidateComputeObservationReceiptFixture) { v.ContractSHA256 = strings.Repeat("d", 64) }, http.StatusOK, ErrAuthorityUnavailable},
+		{"expiry", func(v *candidateComputeObservationReceiptFixture) { v.ReleaseValidUntil = time.Now().UTC().Add(-time.Second) }, http.StatusOK, ErrAuthorityUnavailable},
+		{"status", func(v *candidateComputeObservationReceiptFixture) { v.Status = "VERIFIED" }, http.StatusOK, ErrAuthorityUnavailable},
+		{"revoked", func(*candidateComputeObservationReceiptFixture) {}, http.StatusForbidden, ErrForbidden},
+		{"unavailable", func(*candidateComputeObservationReceiptFixture) {}, http.StatusServiceUnavailable, ErrAuthorityUnavailable},
+	}
+	var mode atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q candidateComputeObservationRequestFixture
+		if r.Method != http.MethodPost || r.URL.Path != candidateComputeObservationPath ||
+			r.Header.Get("Authorization") != "" || r.Header.Get("X-Tenant-ID") != "" ||
+			json.NewDecoder(r.Body).Decode(&q) != nil ||
+			q.SchemaVersion != candidateComputeObservationSchema || q.Selector != expected.Selector {
+			t.Error("unexpected compute observation request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		tc := cases[mode.Load()]
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(tc.status)
+		if tc.status == http.StatusOK {
+			got := expected
+			tc.mutate(&got)
+			_ = json.NewEncoder(w).Encode(got)
+		}
+	}))
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs: clientRoots, Certificates: []tls.Certificate{serverCert}}
+	server.StartTLS()
+	defer server.Close()
+	base, err := newACPPinnedHTTPClient(server.URL, testACPPeer, expected.TenantID, roots, credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.closeIdleConnections()
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mode.Store(int32(i))
+			if err := observeComputeCandidateFixture(context.Background(), base, expected); !errors.Is(err, tc.want) {
+				t.Fatalf("observation result=%v want=%v", err, tc.want)
+			}
+		})
+	}
+	mode.Store(0)
+	if err := observeComputeCandidateFixture(context.Background(), base, expected); err != nil {
+		t.Fatalf("restored observation: %v", err)
 	}
 }
