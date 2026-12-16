@@ -811,11 +811,17 @@ func TestACPProtectedComputeCandidateWireObservation(t *testing.T) {
 		{"policy", func(v *candidateComputeObservationReceiptFixture) { v.Selector.PolicyRevision = "other" }, http.StatusOK, ErrAuthorityUnavailable},
 		{"capability", func(v *candidateComputeObservationReceiptFixture) { v.Selector.CapabilityID = "other" }, http.StatusOK, ErrAuthorityUnavailable},
 		{"resource", func(v *candidateComputeObservationReceiptFixture) { v.Selector.ResourceRef = "other" }, http.StatusOK, ErrAuthorityUnavailable},
-		{"binding", func(v *candidateComputeObservationReceiptFixture) { v.Selector.ToolBindingDigest = strings.Repeat("d", 64) }, http.StatusOK, ErrAuthorityUnavailable},
+		{"binding", func(v *candidateComputeObservationReceiptFixture) {
+			v.Selector.ToolBindingDigest = strings.Repeat("d", 64)
+		}, http.StatusOK, ErrAuthorityUnavailable},
 		{"audience", func(v *candidateComputeObservationReceiptFixture) { v.Selector.Audience = "other" }, http.StatusOK, ErrAuthorityUnavailable},
-		{"config", func(v *candidateComputeObservationReceiptFixture) { v.ConfigDigest = "sha256:" + strings.Repeat("d", 64) }, http.StatusOK, ErrAuthorityUnavailable},
+		{"config", func(v *candidateComputeObservationReceiptFixture) {
+			v.ConfigDigest = "sha256:" + strings.Repeat("d", 64)
+		}, http.StatusOK, ErrAuthorityUnavailable},
 		{"contract", func(v *candidateComputeObservationReceiptFixture) { v.ContractSHA256 = strings.Repeat("d", 64) }, http.StatusOK, ErrAuthorityUnavailable},
-		{"expiry", func(v *candidateComputeObservationReceiptFixture) { v.ReleaseValidUntil = time.Now().UTC().Add(-time.Second) }, http.StatusOK, ErrAuthorityUnavailable},
+		{"expiry", func(v *candidateComputeObservationReceiptFixture) {
+			v.ReleaseValidUntil = time.Now().UTC().Add(-time.Second)
+		}, http.StatusOK, ErrAuthorityUnavailable},
 		{"status", func(v *candidateComputeObservationReceiptFixture) { v.Status = "VERIFIED" }, http.StatusOK, ErrAuthorityUnavailable},
 		{"revoked", func(*candidateComputeObservationReceiptFixture) {}, http.StatusForbidden, ErrForbidden},
 		{"unavailable", func(*candidateComputeObservationReceiptFixture) {}, http.StatusServiceUnavailable, ErrAuthorityUnavailable},
