@@ -127,6 +127,24 @@ def verify_action_hash() -> str:
     actual = hashlib.sha256(DOMAIN.encode("utf-8") + canonical.encode("utf-8")).hexdigest()
     if actual != vector["expected_sha256"]:
         raise AssertionError(f"ActionHash mismatch: got {actual}, want {vector['expected_sha256']}")
+    additional = fixture["additional_action_hashes"]
+    if not additional:
+        raise AssertionError("missing mixed resolved action vectors")
+    for mixed in additional:
+        if mixed["domain_separator"] != DOMAIN:
+            raise AssertionError("mixed ActionHash domain separator mismatch")
+        # Parse canonical fixture bytes using the same numeric path as raw JSON.
+        action = parse_json(json.dumps(mixed["action_request"], ensure_ascii=False))
+        canonical = canonicalize(action)
+        if canonical != mixed["canonical_json"]:
+            raise AssertionError("mixed canonical ActionRequest mismatch")
+        digest = hashlib.sha256(DOMAIN.encode("utf-8") + canonical.encode("utf-8")).hexdigest()
+        if digest != mixed["expected_sha256"]:
+            raise AssertionError("mixed ActionHash mismatch")
+        changed = dict(action, audience=action["audience"] + "-changed")
+        if hashlib.sha256(DOMAIN.encode("utf-8") + canonicalize(changed).encode("utf-8")).hexdigest() == digest:
+            raise AssertionError("changed audience matched original ActionHash")
+    print(f"Mixed resolved ActionHash vectors passed: {len(additional)}")
     return actual
 
 

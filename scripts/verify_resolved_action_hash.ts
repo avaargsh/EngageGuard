@@ -73,6 +73,12 @@ function verifyResolvedActionHash(): string {
       canonical_json: string;
       expected_sha256: string;
     };
+    additional_action_hashes: Array<{
+      domain_separator: string;
+      action_request: JSONValue;
+      canonical_json: string;
+      expected_sha256: string;
+    }>;
   }>("docs/contracts/resolved-action-v1-vectors.json");
   if (fixture.schema_version !== "resolved-action-v1-vectors") throw new Error("unexpected ActionHash vector version");
   if (fixture.action_hash.domain_separator !== domain) throw new Error("ActionHash domain separator mismatch");
@@ -85,6 +91,21 @@ function verifyResolvedActionHash(): string {
   if (digest !== fixture.action_hash.expected_sha256) {
     throw new Error(`ActionHash mismatch: got ${digest}, want ${fixture.action_hash.expected_sha256}`);
   }
+  const additional = fixture.additional_action_hashes;
+  if (!additional.length) throw new Error("missing mixed resolved action vectors");
+  for (const mixed of additional) {
+    if (mixed.domain_separator !== domain) throw new Error("mixed ActionHash domain separator mismatch");
+    const canonical = canonicalize(mixed.action_request);
+    if (canonical !== mixed.canonical_json) throw new Error("mixed canonical ActionRequest mismatch");
+    const actual = createHash("sha256").update(domain, "utf8").update(canonical, "utf8").digest("hex");
+    if (actual !== mixed.expected_sha256) throw new Error("mixed ActionHash mismatch");
+    const action = mixed.action_request as { [key: string]: JSONValue };
+    const changed = { ...action, audience: String(action.audience) + "-changed" };
+    if (createHash("sha256").update(domain, "utf8").update(canonicalize(changed), "utf8").digest("hex") === actual) {
+      throw new Error("changed audience matched original ActionHash");
+    }
+  }
+  console.log(`Mixed resolved ActionHash vectors passed: ${additional.length}`);
   return digest;
 }
 

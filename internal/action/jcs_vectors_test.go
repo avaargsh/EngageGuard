@@ -125,3 +125,50 @@ func TestJCSBoundsNestingAndPreservesRequiredEscaping(t *testing.T) {
 		t.Fatalf("JCS string escaping mismatch: got %q want %q", got, want)
 	}
 }
+
+func TestSharedMixedResolvedActionHashVectors(t *testing.T) {
+	data, err := os.ReadFile("../../docs/contracts/resolved-action-v1-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		SchemaVersion string `json:"schema_version"`
+		Vectors       []struct {
+			DomainSeparator string        `json:"domain_separator"`
+			ActionRequest   ActionRequest `json:"action_request"`
+			CanonicalJSON   string        `json:"canonical_json"`
+			ExpectedSHA256  string        `json:"expected_sha256"`
+		} `json:"additional_action_hashes"`
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.SchemaVersion != "resolved-action-v1-vectors" || len(fixture.Vectors) == 0 {
+		t.Fatal("missing mixed resolved action vectors")
+	}
+	for _, vector := range fixture.Vectors {
+		if vector.DomainSeparator != actionHashDomain {
+			t.Fatal("unexpected ActionHash domain separator")
+		}
+		raw, err := json.Marshal(vector.ActionRequest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonical, err := canonicalJSONObject(raw)
+		if err != nil || string(canonical) != vector.CanonicalJSON {
+			t.Fatalf("mixed canonical JSON mismatch: %s, %v", canonical, err)
+		}
+		got, err := ActionHash(vector.ActionRequest)
+		if err != nil || got != vector.ExpectedSHA256 {
+			t.Fatalf("mixed ActionHash mismatch: %s, %v", got, err)
+		}
+		if !ApprovalMatchesActionHash(got, vector.ActionRequest) {
+			t.Fatal("original mixed action did not match approval")
+		}
+		changed := vector.ActionRequest
+		changed.Audience += "-changed"
+		if ApprovalMatchesActionHash(got, changed) {
+			t.Fatal("changed audience matched approval")
+		}
+	}
+}
