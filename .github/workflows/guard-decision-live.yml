@@ -80,6 +80,26 @@ jobs:
           cache: false
       - name: Verify patched toolchain
         run: test "$(go env GOVERSION)" = "go1.27.5"
+      - name: Require pinned ACP Release tool-binding candidate test
+        working-directory: acp
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/acp-release-tool-binding.log"
+          go test -race -count=1 -v ./internal/authorityhttp -run '^TestCandidateReleaseToolBinding$' | tee "$log"
+          grep -F -- '--- PASS: TestCandidateReleaseToolBinding (' "$log"
+          grep -F -- 'ACP_CANDIDATE_RELEASE_TOOL_BINDING_PASS exact_tuple=true legacy_no_binding=true invalid_denied=true executor=not_verified' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
+      - name: Require pinned Decision Release tool-binding candidate test
+        working-directory: decision
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/decision-release-tool-binding.log"
+          go test -race -count=1 -v ./internal/decision -run '^TestVerifyACPCandidateToolBindingRelease$' | tee "$log"
+          grep -F -- '--- PASS: TestVerifyACPCandidateToolBindingRelease (' "$log"
+          grep -F -- 'DECISION_CANDIDATE_RELEASE_TOOL_BINDING_PASS independent_signed_validation=true invalid_denied=true legacy_contract_unchanged=true executor=not_verified' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
       - name: Apply exact test-only ACP Runtime current Attempt ACL fixture
         shell: bash
         run: |
@@ -217,11 +237,6 @@ jobs:
           assert len(drift) == 5 and set(drift) == {"contract", "policy", "subject", "tool_binding", "audience"}, drift
           print("GUARD_ORIGINAL_REVIEW_SOURCE_SAME_OPERATION_GATE_PASS run=" + next(iter(runs)) + " operation=" + next(iter(operations)) + " acp_full_release_binding=live distinct_transport=true candidate_route=fixture_only drift=fixture residual_callback=absent executor=not_verified production=false")
           PY
-      - name: Record unavailable legacy Release tool-binding selectors as unverified
-        shell: bash
-        run: |
-          echo "::notice::ACP_RELEASE_TOOL_BINDING=UNVERIFIED_NO_CURRENT_TEST_SYMBOL_AT_PINNED_SOURCE"
-          echo "::notice::DECISION_RELEASE_TOOL_BINDING=UNVERIFIED_NO_CURRENT_TEST_SYMBOL_AT_PINNED_SOURCE"
   reviewer-authority:
     runs-on: ubuntu-latest
     timeout-minutes: 15
