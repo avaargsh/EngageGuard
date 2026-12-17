@@ -315,13 +315,13 @@ jobs:
     name: Pinned CCP protected compute candidate interop (non-production)
     runs-on: ubuntu-latest
     env:
-      CCP_HEAD: b19bbf8ba3d227b04450a41ef2f1686b5d2d8375
+      CCP_HEAD: 3ccabecb8ff70ad1d19f57e6fef3f51a780e7681
       GUARD_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: avaargsh/compute-control-panel
-          ref: b19bbf8ba3d227b04450a41ef2f1686b5d2d8375
+          ref: 3ccabecb8ff70ad1d19f57e6fef3f51a780e7681
           path: ccp-interop
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
