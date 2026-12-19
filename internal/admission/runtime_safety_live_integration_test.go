@@ -5,10 +5,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"net/http"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/avaargsh/EngageGuard/internal/issuer"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -27,7 +29,7 @@ func TestLiveRuntimeRunSafetyAuthority(t *testing.T) {
 		t.Fatalf("live Runtime acceptance requires %s", name)
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	ca, err := os.ReadFile(required("GUARD_RUNTIME_CA"))
 	if err != nil {
@@ -114,6 +116,109 @@ func TestLiveRuntimeRunSafetyAuthority(t *testing.T) {
 	if _, err := client.GetRunSafetySnapshot(ctx, tenant, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("absent Run was not denied: %v", err)
 	}
+	var assertRuntimePermit func(string, error, int)
+	// Exercise the separately deployed Guard-specific Runtime listener only
+	// in the source-pinned execution-authority acceptance job.
+	if os.Getenv("GUARD_LIVE_RUNTIME_EXECUTION") == "1" {
+		executionClient, err := NewRuntimeGuardExecutionAuthorityClient(required("GUARD_RUNTIME_EXECUTION_ORIGIN"), required("GUARD_RUNTIME_EXECUTION_SPIFFE"), tenant, roots, cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer executionClient.CloseIdleConnections()
+		const missingTurn = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		assertExecutionDenied := func(stage, run, turn string) {
+			t.Helper()
+			got, err := executionClient.GetGuardExecutionAuthority(ctx, tenant, run, turn)
+			if !errors.Is(err, ErrForbidden) || got != (RuntimeExecutionAuthoritySnapshot{}) {
+				t.Fatalf("%s: denied execution authority returned %+v err=%v", stage, got, err)
+			}
+		}
+		assertExecutionDenied("no Turn", runID, missingTurn)
+		var executionID string
+		if err := db.QueryRow(ctx, "SELECT temporal_execution_id::text FROM runtime_run_attempts WHERE run_attempt_id=$1::uuid", attemptID).Scan(&executionID); err != nil {
+			t.Fatal(err)
+		}
+		insertTurn := func(index int) string {
+			t.Helper()
+			var id string
+			if err := db.QueryRow(ctx, `
+				INSERT INTO runtime_decision_turns
+				(tenant_id,run_id,run_attempt_id,turn_id,invocation_id,turn_index)
+				SELECT $1,$2::uuid,$3::uuid,id,id,$4 FROM (SELECT pg_catalog.gen_random_uuid() AS id) AS fixture
+				RETURNING turn_id::text
+			`, tenant, runID, attemptID, index).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+		first := insertTurn(1)
+		got, err := executionClient.GetGuardExecutionAuthority(ctx, tenant, runID, first)
+		if err != nil || got.RunAttemptID != attemptID || got.TemporalExecutionID != executionID ||
+			got.TurnID != first || got.InvocationID != first || got.TurnIndex != 1 ||
+			got.AgentID != snapshot.AgentID || got.AgentReleaseID != snapshot.AgentReleaseID ||
+			got.SessionID != snapshot.SessionID || got.AttemptGeneration != 1 ||
+			got.AttemptBreakerEpoch != 1 || got.BreakerEpoch != 1 || got.BreakerVersion != 1 {
+			t.Fatalf("actual Runtime execution binding differs from isolated fixture: %+v err=%v", got, err)
+		}
+		second := insertTurn(2)
+		assertExecutionDenied("superseded Turn", runID, first)
+		assertExecutionDenied("foreign Run", ambiguousRunID, second)
+		got, err = executionClient.GetGuardExecutionAuthority(ctx, tenant, runID, second)
+		if err != nil || got.TurnID != second || got.TurnIndex != 2 || got.RunAttemptID != attemptID {
+			t.Fatalf("latest actual Runtime Turn not resolved: %+v err=%v", got, err)
+		}
+		assertRuntimePermit = liveRuntimePermitPreflight(t, ctx, required, roots, ca, executionClient, got)
+		// The script created this dedicated read-only role in a disposable
+		// DB. Remove just one required SELECT privilege after a successful
+		// read, so the actual Runtime listener must return unavailable.
+		// This is an ACL outage fixture, not a deployed service failure.
+		func() {
+			readerCfg, err := pgx.ParseConfig(required("GUARD_RUNTIME_EXECUTION_TEST_DSN"))
+			if err != nil || readerCfg.User != "guard_execution_reader" || readerCfg.Database != db.Config().Database {
+				t.Fatalf("unexpected isolated Runtime reader configuration: %v", err)
+			}
+			var canRead bool
+			if err := db.QueryRow(ctx, "SELECT has_table_privilege('guard_execution_reader','public.runtime_decision_turns','SELECT')").Scan(&canRead); err != nil || !canRead {
+				t.Fatalf("isolated reader missing initial SELECT privilege: %v", err)
+			}
+			const restore = "GRANT SELECT ON TABLE public.runtime_decision_turns TO guard_execution_reader"
+			if _, err := db.Exec(ctx, "REVOKE SELECT ON TABLE public.runtime_decision_turns FROM guard_execution_reader"); err != nil {
+				t.Fatal(err)
+			}
+			restored := false
+			defer func() {
+				if !restored {
+					cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					if _, err := db.Exec(cleanupCtx, restore); err != nil {
+						t.Error(err)
+					}
+				}
+			}()
+			if current, err := executionClient.GetGuardExecutionAuthority(ctx, tenant, runID, second); !errors.Is(err, ErrAuthorityUnavailable) || current != (RuntimeExecutionAuthoritySnapshot{}) {
+				t.Fatalf("Runtime ACL outage returned authority: %+v %v", current, err)
+			}
+			assertRuntimePermit("authority_unavailable", issuer.ErrUnavailable, http.StatusServiceUnavailable)
+			if _, err := db.Exec(ctx, restore); err != nil {
+				t.Fatal(err)
+			}
+			restored = true
+			if current, err := executionClient.GetGuardExecutionAuthority(ctx, tenant, runID, second); err != nil || current != got {
+				t.Fatalf("Runtime ACL restoration changed binding: %+v %v", current, err)
+			}
+			assertRuntimePermit("authority_restored", nil, http.StatusNoContent)
+		}()
+		// Verify the same exact Turn is denied after the existing breaker
+		// and terminal transitions later in this test.
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if got, err := executionClient.GetGuardExecutionAuthority(cleanupCtx, tenant, runID, second); !errors.Is(err, ErrForbidden) || got != (RuntimeExecutionAuthoritySnapshot{}) {
+				t.Errorf("terminal Run retained execution authority: %+v err=%v", got, err)
+			}
+		})
+		t.Log("actual pinned Runtime execution authority verified current Attempt/Turn and denied superseded Turn")
+	}
 	// An independently accepted Run exercises historical Attempt ambiguity
 	// while the original Run stays valid for breaker and terminal tests.
 	if _, err := db.Exec(ctx,
@@ -194,10 +299,16 @@ func TestLiveRuntimeRunSafetyAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDenied()
+	if assertRuntimePermit != nil {
+		assertRuntimePermit("breaker_open", issuer.ErrDenied, http.StatusForbidden)
+	}
 	if _, err := db.Exec(ctx, "UPDATE runs SET status='CANCELLED',updated_at=clock_timestamp() WHERE tenant_id=$1 AND run_id=$2::uuid", tenant, runID); err != nil {
 		t.Fatal(err)
 	}
 	assertDenied()
+	if assertRuntimePermit != nil {
+		assertRuntimePermit("run_cancelled", issuer.ErrDenied, http.StatusForbidden)
+	}
 	var runs, events int
 	if err := db.QueryRow(ctx, "SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM runtime_outbox)").Scan(&runs, &events); err != nil || runs != 2 || events != 2 {
 		t.Fatalf("read-only network authority created effects: %d/%d %v", runs, events, err)

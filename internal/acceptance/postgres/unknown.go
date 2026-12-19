@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"github.com/avaargsh/EngageGuard/internal/action"
 )
 
 // ErrUnknownConflict requires manual reconciliation, never another dispatch.
@@ -37,11 +39,31 @@ func validUnknownReason(reason string) bool {
 // GetDispatchState resolves a single already committed attempt by immutable
 // tenant, operation and attempt IDs. UNKNOWN is not a confirmed failure.
 func (s *Store) GetDispatchState(ctx context.Context, tenant, operationID, attemptID string) (DispatchState, error) {
+	return s.getDispatchState(ctx, tenant, operationID, attemptID, false, "")
+}
+
+// GetResolvedDispatchStateByPermit locates an existing v1 claim after its
+// response (including the generated Attempt ID) was lost. The resolved action
+// must come from trusted state, never an HTTP caller. This is an internal,
+// historical observation only: absence is not final and a positive result
+// neither grants dispatch nor attests current authorization or provider effect.
+func (s *Store) GetResolvedDispatchStateByPermit(ctx context.Context, permitID string, resolved action.ActionRequest) (DispatchState, error) {
+	if s == nil || s.db == nil || ctx == nil {
+		return DispatchState{}, errors.New("Guard database unavailable")
+	}
+	hash, err := action.ActionHash(resolved)
+	if err != nil {
+		return DispatchState{}, ErrDispatchNotFound
+	}
+	return s.getDispatchState(ctx, resolved.TenantID, resolved.OperationID, permitID, true, hash)
+}
+
+func (s *Store) getDispatchState(ctx context.Context, tenant, operationID, identity string, byPermit bool, expectedHash string) (DispatchState, error) {
 	var value DispatchState
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || ctx == nil {
 		return value, errors.New("Guard database unavailable")
 	}
-	if !tenantIDPattern.MatchString(tenant) || !validDispatchUUID(operationID) || !validDispatchUUID(attemptID) {
+	if !tenantIDPattern.MatchString(tenant) || !validDispatchUUID(operationID) || !validDispatchUUID(identity) {
 		return value, ErrDispatchNotFound
 	}
 	tx, err := s.beginLedgerTx(ctx, true)
@@ -74,8 +96,10 @@ func (s *Store) GetDispatchState(ctx context.Context, tenant, operationID, attem
 		FROM guard_operation_intents i
 		LEFT JOIN guard_operation_unknown_events e
 		  ON e.tenant_id=i.tenant_id AND e.attempt_id=i.attempt_id
-		WHERE i.tenant_id=$1 AND i.operation_id=$2::uuid AND i.attempt_id=$3::uuid
-	`, tenant, operationID, attemptID).Scan(
+		WHERE i.tenant_id=$1 AND i.operation_id=$2::uuid
+		  AND CASE WHEN $4::boolean THEN i.permit_id=$3::uuid AND i.action_hash=$5::text
+		           ELSE i.attempt_id=$3::uuid END
+	`, tenant, operationID, identity, byPermit, expectedHash).Scan(
 		&value.TenantID, &value.OperationID, &value.PermitID,
 		&value.AttemptID, &value.ActionHash, &value.State, &reason,
 		&claimed, &audited,

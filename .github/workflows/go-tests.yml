@@ -3,7 +3,9 @@ name: Go EngageGuard action tests
 on:
   pull_request:
   push:
-    branches: ['feature/**', 'fix/**']
+    # Pull requests already validate feature/fix branches; keep push CI for main only.
+    branches: ['main']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,8 +15,9 @@ env:
   GOTOOLCHAIN: local
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  # Preserve every main verification run, including pending runs.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -37,6 +40,8 @@ jobs:
       GUARD_PG_DSN: postgres://guard_ci:guard-ci-pass@127.0.0.1:5432/guard_ci?sslmode=disable
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version: '1.26.12'
@@ -44,9 +49,102 @@ jobs:
         run: |
           test "$(go env GOVERSION)" = "go1.26.12"
           go version
+      - name: Verify local demo exit-status regression
+        shell: bash
+        run: |
+          bash -n scripts/demo-local-admission.sh
+          bash -n scripts/test-demo-local-admission.sh
+          bash scripts/test-demo-local-admission.sh
       - run: go mod verify
+      - run: go mod tidy -diff
       - run: go test -race -count=1 ./...
+      - name: Require real PostgreSQL approval identity postflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$GUARD_PG_DSN"
+          go test -race -count=1 -v ./internal/approval -run '^(TestReviewServiceIdentityPostflight|TestPostgresApprovalIndependentPools|TestQueryOperationAuthorityBoundary|TestQueryOperationHTTP)$' | tee "$RUNNER_TEMP/approval-postflight.log"
+          grep -F -- '--- PASS: TestQueryOperationAuthorityBoundary (' "$RUNNER_TEMP/approval-postflight.log"
+          grep -F -- '--- PASS: TestQueryOperationHTTP (' "$RUNNER_TEMP/approval-postflight.log"
+          grep -F -- '--- PASS: TestReviewServiceIdentityPostflight (' "$RUNNER_TEMP/approval-postflight.log"
+          grep -F -- '--- PASS: TestPostgresApprovalIndependentPools/identity_postflight_before_decision' "$RUNNER_TEMP/approval-postflight.log"
+          grep -F -- '--- PASS: TestPostgresApprovalIndependentPools/identity_postflight_before_revocation' "$RUNNER_TEMP/approval-postflight.log"
+          for phase in effective_pending effective_approved effective_revoked operation_reconnect_pending operation_reconnect_approved operation_reconnect_revoked; do
+            grep -F -- "--- PASS: TestPostgresApprovalIndependentPools/$phase (" "$RUNNER_TEMP/approval-postflight.log"
+          done
+      - name: Require real PostgreSQL approval-bound Permit lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$GUARD_PG_DSN"
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^(TestApprovalBoundPermitLifecycle|TestApprovalBoundPreEffectRejectsMissingApproval|TestApprovalRevokedAfterPermitCommit)$' | tee "$RUNNER_TEMP/approval-permit.log"
+          for phase in revoked expired; do
+            grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/$phase (" "$RUNNER_TEMP/approval-permit.log"
+          done
+          grep -F -- '--- PASS: TestApprovalBoundPreEffectRejectsMissingApproval (' "$RUNNER_TEMP/approval-permit.log"
+          grep -F -- '--- PASS: TestApprovalRevokedAfterPermitCommit (' "$RUNNER_TEMP/approval-permit.log"
+          grep -F -- '--- PASS: TestApprovalBoundPermitLifecycle/revoked/mtls_gate_revocation_between_reads (' "$RUNNER_TEMP/approval-permit.log"
+      - name: Require independent issuer review evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v ./internal/issuer -run '^(TestReviewBoundAuthorityRequiresIndependentCurrentEvidence|TestIssuerPostPersistAuthorityFence)$' | tee "$RUNNER_TEMP/issuer-review.log"
+          for phase in valid missing_risk risk_denied risk_binding_drift risk_revision_drift risk_postflight_drift risk_unavailable approval_revoked approval_postflight_revoked canceled base_attempt_drift base_turn_drift base_policy_drift base_denied base_unavailable base_canceled base_deadline_expired base_deadline_shorter; do
+            grep -F -- "--- PASS: TestReviewBoundAuthorityRequiresIndependentCurrentEvidence/$phase (" "$RUNNER_TEMP/issuer-review.log"
+          done
+          for phase in unchanged denied unavailable risk_drift attempt_drift shortened_deadline; do
+            grep -F -- "--- PASS: TestIssuerPostPersistAuthorityFence/$phase (" "$RUNNER_TEMP/issuer-review.log"
+          done
+          for phase in revoked expired; do
+            grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/$phase/risk_denied_before_issue (" "$RUNNER_TEMP/approval-permit.log"
+          done
+      - name: Require PostgreSQL Risk Authority mTLS read/revoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$GUARD_PG_DSN"
+          go test -race -count=1 -v ./internal/issuer -run "TestPostgresRiskAuthorityMTLSReadAndRevoke" | tee "$RUNNER_TEMP/risk-authority-mtls.log"
+          grep -F -- "RISK_AUTHORITY_POSTGRES_MTLS_READ_REVOKE_PASS" "$RUNNER_TEMP/risk-authority-mtls.log"
+      - name: Require reviewer action evidence postflight freshness
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v ./internal/admission -run '^TestReviewerActionEvidenceResolverPostflightFreshness$' | tee "$RUNNER_TEMP/reviewer-action-freshness.log"
+          for phase in expires_during_resolution expires_before_return clamp_to_intent clock_regresses postflight_clock_regresses revoke_has_no_intent_deadline; do
+            grep -F -- "--- PASS: TestReviewerActionEvidenceResolverPostflightFreshness/$phase (" "$RUNNER_TEMP/reviewer-action-freshness.log"
+          done
       - run: go vet ./...
+      - name: Run Makefile vet and test
+        run: make vet && make test
+      - name: Scan Go source and tests for known vulnerabilities
+        env:
+          GOBIN: ${{ runner.temp }}/guard-scan-tools
+          GOVULNDB: https://vuln.go.dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GOBIN" "$RUNNER_TEMP/guard-vulnerability-report"
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          go version -m "$GOBIN/govulncheck" | tee "$RUNNER_TEMP/guard-vulnerability-report/scanner.txt"
+          printf 'source_sha=%s\ngo=%s\nscanner=golang.org/x/vuln/cmd/govulncheck@v1.10.0\ndatabase=https://vuln.go.dev\n' "$(git rev-parse HEAD)" "$(go env GOVERSION)" > "$RUNNER_TEMP/guard-vulnerability-report/context.txt"
+          for scope in source tests; do
+            args=()
+            if [[ "$scope" == tests ]]; then args=(-test); fi
+            "$GOBIN/govulncheck" "${args[@]}" -show verbose -db https://vuln.go.dev ./... 2>&1 | tee "$RUNNER_TEMP/guard-vulnerability-report/$scope.txt"
+            if grep -Eq '^Vulnerability #[0-9]+:' "$RUNNER_TEMP/guard-vulnerability-report/$scope.txt"; then
+              echo 'scan reported a vulnerability record, including module-only findings; fail closed' >&2
+              exit 1
+            fi
+          done
+          git diff --exit-code -- go.mod go.sum
+      - name: Retain vulnerability scan evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: go-vulnerability-${{ github.sha }}
+          path: ${{ runner.temp }}/guard-vulnerability-report/
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22.16.0'
@@ -68,3 +166,229 @@ jobs:
             gofmt -d $files
             exit 1
           fi
+
+      - name: Checkout exact original identity candidate source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Require pinned ACP WorkspaceWrite cross-language vectors
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          ACP_VECTOR_HEAD: f2ff10dfb3bacea7e52c635c5fe0816b002cd761
+          ACP_VECTOR_BLOB: e7e8c686dfd7cad4c189c5526662135f1c598f5b
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          dir="$(mktemp -d "$RUNNER_TEMP/acp-workspace-vectors.XXXXXX")"
+          curl --fail --silent --show-error --max-time 30 --proto '=https' \
+            "https://raw.githubusercontent.com/avaargsh/agent-control-panel/$ACP_VECTOR_HEAD/contracts/engageguard/action-hash/v0.1/workspace-write-vectors.json" \
+            -o "$dir/acp.json"
+          test "$(git hash-object "$dir/acp.json")" = "$ACP_VECTOR_BLOB"
+          python3 scripts/prepare_acp_workspace_vectors.py "$dir/acp.json" "$dir/normalized.json"
+          export GUARD_WORKSPACE_VECTOR_FILE="$dir/normalized.json"
+          go test -race -count=1 -v ./internal/action -run '^TestWorkspaceActionHashCrossLanguageGoldenVectors$' | tee "$dir/go.log"
+          python3 scripts/verify_workspace_jcs.py | tee "$dir/python.log"
+          node --experimental-strip-types scripts/verify_workspace_jcs.ts | tee "$dir/typescript.log"
+          for vector in workspace-write-ascii workspace-write-unicode-and-escaping; do
+            grep -F -- "--- PASS: TestWorkspaceActionHashCrossLanguageGoldenVectors/$vector (" "$dir/go.log"
+            grep -Fx "python WorkspaceWrite JCS-subset OK: $vector" "$dir/python.log"
+            grep -Fx "typescript WorkspaceWrite JCS-subset OK: $vector" "$dir/typescript.log"
+          done
+          if grep -F -- '--- SKIP:' "$dir/go.log"; then exit 1; fi
+          echo "ACP_WORKSPACE_VECTOR_INTEROP_PASS acp_head=$ACP_VECTOR_HEAD blob=$ACP_VECTOR_BLOB guard_head=$EXPECTED_SOURCE_HEAD vectors=2 languages=3 scope=legacy-v0.1 production=false"
+      - name: Require exact-source resolved executor credential qualification
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          log="$RUNNER_TEMP/resolved-executor-credential.log"
+          go test -race -count=1 -v ./internal/executorpep -run '^(TestResolvedGateExactCredentialLifecycleOverMTLS|TestResolvedGateRejectsChangedPeerCredentialDuringRead|TestResolvedGateRejectsIdentityAndMissingSources)$' | tee "$log"
+          for name in TestResolvedGateExactCredentialLifecycleOverMTLS TestResolvedGateRejectsChangedPeerCredentialDuringRead TestResolvedGateRejectsIdentityAndMissingSources; do
+            grep -F -- "--- PASS: $name (" "$log"
+          done
+          for phase in original_active same_SPIFFE_unknown_leaf rotated_old_leaf_revoked rotated_new_leaf_accepted wrong_pinned_root_observation revoked_between_live_reads authority_unavailable same_audience_different_binding; do
+            grep -F -- "--- PASS: TestResolvedGateExactCredentialLifecycleOverMTLS/$phase (" "$log"
+          done
+          grep -F 'GUARD_RESOLVED_EXECUTOR_CREDENTIAL_CANDIDATE_PASS mtls=real same_spiffe_distinct_leaf=true rotation=verified revoked=denied mid_read_revocation=denied outage=denied binding_drift=denied registry=fixture effect=absent production=false' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
+      - name: Require exact-source current issuance authority fence
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          test -n "$GUARD_PG_DSN"
+          log="$RUNNER_TEMP/resolved-current-authority.log"
+          go test -race -count=1 -v ./internal/executorpep -run '^TestResolvedGateTypedAuthorityFence$' | tee "$log"
+          for phase in tool_binding contract policy hash expired missing_attempt missing_turn missing_approval missing_risk mid_read_attempt mid_read_turn mid_read_approval mid_read_risk; do
+            grep -F -- "--- PASS: TestResolvedGateTypedAuthorityFence/$phase (" "$log"
+          done
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^TestApprovalBoundPermitLifecycle$' | tee -a "$log"
+          for phase in live_attempt_drift live_turn_drift live_approval_drift live_risk_drift live_risk_changes_between_reads live_same_authority_restored; do
+            grep -F -- "--- PASS: TestApprovalBoundPermitLifecycle/revoked/$phase (" "$log"
+          done
+          grep -F 'GUARD_RESOLVED_CURRENT_ISSUANCE_FENCE_PASS postgres=real mtls=real attempt=bound turn=bound approval=bound risk=bound drift=denied restored=true authority=fixture effect=absent production=false' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
+      - name: Require independent executor credential read candidate evidence
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          test -n "$GUARD_PG_DSN"
+          log="$RUNNER_TEMP/executor-credential-remote.log"
+          go test -race -count=1 -v ./internal/admission -run '^TestExecutorCredentialReadBoundaryPostgresMTLS$' | tee "$log"
+          for phase in active unknown_same_spiffe_leaf rotated_old_revoked rotated_new_active wrong_binding wrong_root wrong_leaf wrong_audience replay duplicate expired_receipt oversized_ttl invalid_revision inactive_receipt registry_acl_outage final_revision_drift final_revocation wrong_registry_identity; do
+            grep -F -- "--- PASS: TestExecutorCredentialReadBoundaryPostgresMTLS/$phase (" "$log"
+          done
+          grep -F 'GUARD_EXECUTOR_CREDENTIAL_REMOTE_READ_CANDIDATE_PASS mtls=real postgres=real registry=fixture reader=select_only challenge=fresh rotation=verified revoked=denied final_drift=denied acl_outage=denied effect=absent production=false' "$log"
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
+      - name: Require exact-source digest and committed claim recovery evidence
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          test -n "$GUARD_PG_DSN"
+          log="$RUNNER_TEMP/guard-claim-recovery.log"
+          go test -race -count=1 -v ./internal/action -run '^TestSHA256V1SchemaAndActionBoundaries$' | tee "$log"
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^TestResolvedClaimResponseLossReadOnlyRecovery$' | tee -a "$log"
+          for name in TestSHA256V1SchemaAndActionBoundaries TestResolvedClaimResponseLossReadOnlyRecovery; do
+            grep -F -- "--- PASS: $name (" "$log"
+          done
+          if grep -F -- '--- SKIP:' "$log"; then exit 1; fi
+      - name: Require exact-source original identity PostgreSQL candidate evidence
+        shell: bash
+        env:
+          EXPECTED_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_HEAD"
+          echo "ORIGINAL_IDENTITY_SOURCE_HEAD=$(git rev-parse HEAD)"
+          test -n "$GUARD_PG_DSN"
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^(TestOriginalRuntimeIdentitySchemaCandidate|TestOriginalRuntimeIdentityAtomicAcceptanceCandidate|TestOriginalIdentityLegacyAdmissionFenceCandidate|TestOriginalIdentityCatalogDriftCandidate|TestOriginalIdentityIndependentDatabaseRolesCandidate)$' | tee "$RUNNER_TEMP/original-identity.log"
+          for name in TestOriginalRuntimeIdentitySchemaCandidate TestOriginalRuntimeIdentityAtomicAcceptanceCandidate TestOriginalIdentityLegacyAdmissionFenceCandidate TestOriginalIdentityCatalogDriftCandidate TestOriginalIdentityIndependentDatabaseRolesCandidate; do
+            grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/original-identity.log"
+          done
+          for marker in SCHEMA TRANSACTION LEGACY_FENCE CATALOG ROLE TX_ROLE READER ADAPTER MIDTX_DCL; do
+            grep -F "GUARD_ORIGINAL_IDENTITY_${marker}_CANDIDATE_PASS" "$RUNNER_TEMP/original-identity.log"
+          done
+          grep -F -- '--- PASS: TestOriginalIdentityIndependentDatabaseRolesCandidate/mid_transaction_dcl (' "$RUNNER_TEMP/original-identity.log"
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-identity.log"; then exit 1; fi
+          go test -race -count=1 -v ./internal/admission -run '^TestBoundAdmissionIdentityCandidate$' | tee "$RUNNER_TEMP/original-bound-admission.log"
+          grep -F -- '--- PASS: TestBoundAdmissionIdentityCandidate (' "$RUNNER_TEMP/original-bound-admission.log"
+          grep -F 'GUARD_BOUND_ADMISSION_CONTRACT_CANDIDATE_PASS' "$RUNNER_TEMP/original-bound-admission.log"
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-bound-admission.log"; then exit 1; fi
+          go test -race -count=1 -v ./internal/admission -run '^(TestIsolatedBoundAdmissionPostgresFixture|TestLiveBoundAdmissionCandidate)$' | tee "$RUNNER_TEMP/original-bound-live.log"
+          for name in TestIsolatedBoundAdmissionPostgresFixture TestLiveBoundAdmissionCandidate; do
+            grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/original-bound-live.log"
+          done
+          grep -F 'GUARD_BOUND_ADMISSION_ISOLATED_FIXTURE_PASS' "$RUNNER_TEMP/original-bound-live.log"
+          grep -F 'GUARD_BOUND_ADMISSION_LIVE_CANDIDATE_PASS' "$RUNNER_TEMP/original-bound-live.log"
+          grep -F -- '--- PASS: TestLiveBoundAdmissionCandidate/http_response_loss (' "$RUNNER_TEMP/original-bound-live.log"
+          grep -F 'GUARD_BOUND_ADMISSION_HTTP_ACK_LOSS_CANDIDATE_PASS' "$RUNNER_TEMP/original-bound-live.log"
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-bound-live.log"; then exit 1; fi
+          go test -race -count=1 -v ./internal/admission -run '^TestOriginalIdentityDatabaseCommitWireLossCandidate$' | tee "$RUNNER_TEMP/original-commit-wire.log"
+          for name in committed_ack_lost commit_not_sent; do
+            grep -F -- "--- PASS: TestOriginalIdentityDatabaseCommitWireLossCandidate/$name (" "$RUNNER_TEMP/original-commit-wire.log"
+            grep -F "GUARD_ORIGINAL_IDENTITY_DB_COMMIT_WIRE_CASE_PASS case=$name" "$RUNNER_TEMP/original-commit-wire.log"
+          done
+          grep -F -- '--- PASS: TestOriginalIdentityDatabaseCommitWireLossCandidate (' "$RUNNER_TEMP/original-commit-wire.log"
+          grep -F 'GUARD_ORIGINAL_IDENTITY_DB_COMMIT_WIRE_CANDIDATE_PASS' "$RUNNER_TEMP/original-commit-wire.log"
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-commit-wire.log"; then exit 1; fi
+          go test -race -count=1 -v ./internal/admission -run '^TestOriginalIdentityProcessRestartCandidate$' | tee "$RUNNER_TEMP/original-restart.log"
+          grep -F -- '--- PASS: TestOriginalIdentityProcessRestartCandidate (' "$RUNNER_TEMP/original-restart.log"
+          grep -F 'GUARD_ORIGINAL_IDENTITY_PROCESS_RESTART_CANDIDATE_PASS' "$RUNNER_TEMP/original-restart.log"
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-restart.log"; then exit 1; fi
+          go test -race -count=1 -v ./internal/acceptance/postgres -run '^TestPermitIssuerAndClaimerRoleSeparation$/^original_identity_candidate_acl$' | tee "$RUNNER_TEMP/original-identity-permit-acl.log"
+          grep -F -- '--- PASS: TestPermitIssuerAndClaimerRoleSeparation/original_identity_candidate_acl (' "$RUNNER_TEMP/original-identity-permit-acl.log"
+          grep -F 'GUARD_ORIGINAL_IDENTITY_PERMIT_ACL_CANDIDATE_PASS' "$RUNNER_TEMP/original-identity-permit-acl.log"
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/original-identity-permit-acl.log"; then exit 1; fi
+
+  protected-compute-interop:
+    name: Pinned CCP protected compute candidate interop (non-production)
+    runs-on: ubuntu-latest
+    env:
+      CCP_HEAD: 3ccabecb8ff70ad1d19f57e6fef3f51a780e7681
+      GUARD_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: avaargsh/compute-control-panel
+          ref: 3ccabecb8ff70ad1d19f57e6fef3f51a780e7681
+          path: ccp-interop
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: guard-interop
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Produce exact CCP candidate vectors
+        working-directory: ccp-interop
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CCP_HEAD"
+          test "$(go env GOVERSION)" = "go1.27.5"
+          export CCP_COMPUTE_INTEROP_OUTPUT="$RUNNER_TEMP/ccp-compute-interop.json"
+          rm -f "$CCP_COMPUTE_INTEROP_OUTPUT"
+          go test -race -count=1 -v ./internal/httpapi -run '^TestProtectedComputeInteropProducer$' | tee "$RUNNER_TEMP/ccp-compute-interop.log"
+          grep -F -- '--- PASS: TestProtectedComputeInteropProducer (' "$RUNNER_TEMP/ccp-compute-interop.log"
+          test -s "$CCP_COMPUTE_INTEROP_OUTPUT"
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Compare exact Guard candidate with CCP producer
+        working-directory: guard-interop
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GUARD_HEAD"
+          test "$(go env GOVERSION)" = "go1.26.12"
+          export CCP_COMPUTE_INTEROP_OUTPUT="$RUNNER_TEMP/ccp-compute-interop.json"
+          go test -tags computeinterop -race -count=1 -v ./internal/action -run '^TestPinnedCCPComputeInterop$' | tee "$RUNNER_TEMP/guard-compute-interop.log"
+          for kind in CREATE DELETE; do
+            grep -F -- "--- PASS: TestPinnedCCPComputeInterop/$kind (" "$RUNNER_TEMP/guard-compute-interop.log"
+          done
+          if grep -F -- '--- SKIP:' "$RUNNER_TEMP/ccp-compute-interop.log" "$RUNNER_TEMP/guard-compute-interop.log"; then exit 1; fi
+          echo "PROTECTED_COMPUTE_CANDIDATE_INTEROP_PASS ccp=$CCP_HEAD guard=$GUARD_HEAD vectors=2 production=false permit=false mtls=false"
+
+  local-demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.26.12'
+      - name: Install PostgreSQL 16 server tools if needed
+        shell: bash
+        run: |
+          if [[ ! -x /usr/lib/postgresql/16/bin/initdb || ! -x /usr/lib/postgresql/16/bin/pg_ctl ]]; then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y postgresql-16
+          fi
+          test -x /usr/lib/postgresql/16/bin/initdb
+          test -x /usr/lib/postgresql/16/bin/pg_ctl
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - name: Run documented local demo with real PostgreSQL
+        shell: bash
+        run: |
+          test "$(go env GOVERSION)" = "go1.26.12"
+          test "$(id -u)" -ne 0
+          initdb --version
+          pg_ctl --version
+          bash scripts/demo-local-admission.sh

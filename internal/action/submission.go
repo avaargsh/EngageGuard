@@ -43,15 +43,19 @@ func (s ActionSubmission) Validate() error {
 		!validActionField(s.RunID) || !validActionField(s.DecisionID) ||
 		!validActionField(s.PlanID) || !validSHA256(s.PlanHash) ||
 		!validActionField(s.StepID) || !validActionField(s.Capability.ID) ||
-		!validActionField(s.Capability.Version) ||
+		!validActionCapabilityVersion(s.Capability.Version) ||
 		!validActionField(s.ResourceRef) {
 		return errors.New("invalid submission identity or capability reference")
 	}
 	if len(s.Arguments) == 0 || len(s.Arguments) > maxArgumentsBytes {
 		return errors.New("invalid submission arguments size")
 	}
-	if _, err := canonicalJSONObject(s.Arguments); err != nil {
+	canonical, err := canonicalJSONObject(s.Arguments)
+	if err != nil {
 		return fmt.Errorf("invalid submission arguments: %w", err)
+	}
+	if s.Capability.ID == metadataCaptureID {
+		return validateMetadataCapture(s.Capability.Version, s.ResourceRef, canonical)
 	}
 	return nil
 }

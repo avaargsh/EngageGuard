@@ -1,0 +1,32 @@
+diff --git a/internal/runtimeinspect/live_runtime_decision_test.go b/internal/runtimeinspect/live_runtime_decision_test.go
+index 9c65227..e4a7545 100644
+--- a/internal/runtimeinspect/live_runtime_decision_test.go
++++ b/internal/runtimeinspect/live_runtime_decision_test.go
+@@ -51,7 +51,7 @@ func startLiveRuntimeDecisionAuthority(t *testing.T, dsn, dir, clientCA string,
+ 	})
+ 	for _, grant := range []string{
+ 		"GRANT USAGE ON SCHEMA public TO " + quoted,
+-		"GRANT SELECT ON runs,runtime_run_principal_snapshots,runtime_run_attempts,runtime_decision_turns,runtime_decision_checkpoints,runtime_circuit_breakers TO " + quoted,
++		"GRANT SELECT ON runs,runtime_run_principal_snapshots,runtime_run_attempts,runtime_current_attempts,runtime_decision_turns,runtime_decision_checkpoints,runtime_circuit_breakers TO " + quoted,
+ 	} {
+ 		if _, err := admin.Exec(ctx, grant); err != nil {
+ 			t.Fatal("Runtime isolated LOGIN grant failed")
+@@ -70,6 +70,18 @@ func startLiveRuntimeDecisionAuthority(t *testing.T, dsn, dir, clientCA string,
+ 		_ = readConn.Close(ctx)
+ 		t.Fatal("Runtime authority read-only role obtained write permission")
+ 	}
++	// The integrated Runtime also requires its current Attempt pointer. Only
++	// SELECT is authorized; neither this reader nor Decision can mutate it.
++	var pointerReadOnly bool
++	if err := readConn.QueryRow(ctx, `SELECT has_table_privilege(current_user, 'public.runtime_current_attempts', 'SELECT') AND NOT has_table_privilege(current_user, 'public.runtime_current_attempts', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')`).Scan(&pointerReadOnly); err != nil || !pointerReadOnly {
++		_ = readConn.Close(ctx)
++		t.Fatal("Runtime current Attempt pointer requires SELECT-only privilege")
++	}
++	if _, err := readConn.Exec(ctx, "SELECT generation FROM public.runtime_current_attempts WHERE false"); err != nil {
++		_ = readConn.Close(ctx)
++		t.Fatal("Runtime current Attempt pointer SELECT unavailable")
++	}
++	t.Log("SAME_RUN_RUNTIME_CURRENT_ATTEMPT_ACL_PASS select=allowed write=denied")
+ 	_ = readConn.Close(ctx)
+ 	_, cert, _ := testSPIFFECertificatesFor(t, "spiffe://example.org/runtime-decision", "spiffe://example.org/unused-client")
+ 	certFile, keyFile := filepath.Join(dir, "runtime-decision.pem"), filepath.Join(dir, "runtime-decision.key")

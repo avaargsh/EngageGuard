@@ -55,6 +55,8 @@ type handler struct {
 	resolver PrincipalResolver
 	verifier RunVerifier
 	store    AcceptanceStore
+	bound    boundAdmissionStore
+	strict   bool
 }
 
 func NewHandler(resolver PrincipalResolver, verifier RunVerifier, store AcceptanceStore) http.Handler {
@@ -73,11 +75,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if nilAuthority(h.resolver) || nilAuthority(h.verifier) || nilAuthority(h.store) {
+	if nilAuthority(h.resolver) || nilAuthority(h.verifier) ||
+		(h.strict && nilAuthority(h.bound)) || (!h.strict && nilAuthority(h.store)) {
 		http.Error(w, "Guard admission authority unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	principal, err := h.resolver.ResolvePrincipal(r.Context(), r)
+	var principal Principal
+	var identity postgres.OriginalRuntimeIdentity
+	var err error
+	if h.strict {
+		principal, identity, err = resolveBoundAdmissionIdentity(r.Context(), h.resolver, r)
+	} else {
+		principal, err = h.resolver.ResolvePrincipal(r.Context(), r)
+	}
 	if err != nil {
 		if errors.Is(err, ErrUnauthenticated) {
 			http.Error(w, "unauthenticated", http.StatusUnauthorized)
@@ -146,16 +156,27 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	operation, created, err := h.store.Accept(r.Context(), principal.TenantID, keys[0], raw)
+	var operation postgres.Operation
+	var created bool
+	if h.strict {
+		if r.Context().Err() != nil {
+			http.Error(w, "Guard admission unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		operation, created, err = h.bound.AcceptOriginalIdentity(r.Context(), identity, keys[0], raw)
+	} else {
+		operation, created, err = h.store.Accept(r.Context(), principal.TenantID, keys[0], raw)
+	}
 	if err != nil {
-		if errors.Is(err, postgres.ErrConflict) {
+		if errors.Is(err, postgres.ErrConflict) || (h.strict && errors.Is(err, postgres.ErrOriginalIdentityConflict)) {
 			http.Error(w, "idempotency key conflicts with a prior submission", http.StatusConflict)
 		} else {
 			http.Error(w, "Guard admission unavailable", http.StatusServiceUnavailable)
 		}
 		return
 	}
-	if operation.OperationID == "" || operation.Status != "ACCEPTED" || operation.TenantID != principal.TenantID {
+	if operation.OperationID == "" || operation.Status != "ACCEPTED" || operation.TenantID != principal.TenantID ||
+		(h.strict && !validBoundAdmissionReceipt(operation, keys[0], raw)) {
 		http.Error(w, "invalid Guard admission receipt", http.StatusServiceUnavailable)
 		return
 	}
