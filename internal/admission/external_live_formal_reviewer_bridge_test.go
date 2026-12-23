@@ -11,6 +11,8 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -84,6 +86,22 @@ func actualFormalReviewerAccess(t *testing.T, ctx context.Context, source *origi
 	server, err := NewReviewerActionEvidenceMTLSServer("127.0.0.1:0", handler, identity, clientRoots)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+		original := server.Handler
+		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			record := httptest.NewRecorder()
+			original.ServeHTTP(record, r)
+			t.Logf("formal reviewer evidence response status=%d elapsed=%s", record.Code, time.Since(start))
+			for key, values := range record.Header() {
+				for _, v := range values {
+					w.Header().Add(key, v)
+				}
+			}
+			w.WriteHeader(record.Code)
+			_, _ = w.Write(record.Body.Bytes())
+		})
 	}
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {

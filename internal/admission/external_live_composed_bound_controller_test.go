@@ -136,10 +136,18 @@ func TestExternalLiveBoundAdmissionController(t *testing.T) {
 			(SELECT count(*) FROM guard_provider_observations WHERE outcome='FOUND')`).Scan(&approvals, &risks, &revokedRisks, &claims, &audits, &unknowns, &observations); err != nil {
 			t.Fatal(err)
 		}
-		if approvals != 2 || risks != 1 || revokedRisks != 1 || claims != 1 || audits != 1 || unknowns != 1 || observations != 1 {
-			t.Fatalf("unexpected metrics journal totals %d/%d/%d/%d/%d/%d/%d", approvals, risks, revokedRisks, claims, audits, unknowns, observations)
+		if config.Metrics.Result.Role != "" {
+			var success, results int
+			if err := admin.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM guard_operation_intents WHERE state='SUCCEEDED'),(SELECT count(*) FROM guard_known_read_results)").Scan(&success, &results); err != nil || success != 1 || results != 1 || approvals != 2 || risks != 1 || revokedRisks != 1 || claims != 0 || audits != 1 || unknowns != 0 || observations != 0 {
+				t.Fatalf("known read durable totals invalid success=%d results=%d: %v", success, results, err)
+			}
+			t.Log("GUARD_KNOWN_READ_DURABLE_COUNTS_PASS success=1 result=1 unknown=0")
+		} else {
+			if approvals != 2 || risks != 1 || revokedRisks != 1 || claims != 1 || audits != 1 || unknowns != 1 || observations != 1 {
+				t.Fatalf("unexpected metrics journal totals %d/%d/%d/%d/%d/%d/%d", approvals, risks, revokedRisks, claims, audits, unknowns, observations)
+			}
+			t.Log("GUARD_METRICS_DURABLE_COUNTS_PASS approval_events=2 risk=1 risk_revocation=1 claim=1 audit=1 unknown=1 observed=1")
 		}
-		t.Log("GUARD_METRICS_DURABLE_COUNTS_PASS approval_events=2 risk=1 risk_revocation=1 claim=1 audit=1 unknown=1 observed=1")
 	}
 	if ops != 1 || snapshots != 1 || identities != 1 || events != 1 || permits != wantPermits {
 		t.Fatalf("final durable ledger counts: %d %d %d %d %d", ops, snapshots, identities, events, permits)

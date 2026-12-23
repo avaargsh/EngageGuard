@@ -338,7 +338,11 @@ func (h *reviewerActionEvidenceHandler) ServeHTTP(w http.ResponseWriter, r *http
 		http.Error(w, "noncanonical or out-of-scope authority request", http.StatusBadRequest)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	// The resolver deliberately performs two independent complete
+	// authority reads. Bound their combined network/DB work without
+	// extending the evidence, OAuth, policy or intent validity windows.
+	// The caller's shorter cancellation deadline still prevails.
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	receipt, err := h.resolver.ResolveReviewerActionEvidence(ctx, request)
 	if errors.Is(err, ErrReviewerActionEvidenceDenied) {

@@ -45,6 +45,8 @@ import (
 type metricsRole struct{ DSN, Role string }
 type metricsPermitFixture struct {
 	ApprovalWriter, ApprovalReader, Issuer, Claimer, Risk, Preflight, Reconcile metricsRole
+	Result                                                                      metricsRole
+	ResultPin                                                                   string
 }
 
 func provisionMetricsPermitFixture(t *testing.T, admin *sql.DB, base *pgx.ConnConfig, asDSN func(*pgx.ConnConfig) string) *metricsPermitFixture {
@@ -96,6 +98,14 @@ func provisionMetricsPermitFixture(t *testing.T, admin *sql.DB, base *pgx.ConnCo
 		Risk:           newRole("risk", "guard_metrics_risk", "SELECT ON guard_metrics_risk.risk_schema_migrations", "SELECT, INSERT ON guard_metrics_risk.risk_policy_versions,guard_metrics_risk.risk_decisions,guard_metrics_risk.risk_revocations", "UPDATE (decision_id) ON guard_metrics_risk.risk_decisions"),
 		Preflight:      newRole("preflight", "guard_bound", "SELECT ON guard_permits,guard_permit_authority_evidence,guard_operation_intents,guard_execution_audit,guard_operation_unknown_events,guard_approval_events"),
 		Reconcile:      newRole("reconcile", "guard_bound", "SELECT ON guard_permits,guard_operation_intents,guard_execution_audit,guard_operation_unknown_events,guard_provider_observations", "UPDATE (state) ON guard_operation_intents", "INSERT ON guard_operation_unknown_events,guard_provider_observations"),
+	}
+	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+		pin, err := postgres.InstallKnownReadResultCandidate(ctx, admin, "guard_bound")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.ResultPin = pin
+		f.Result = newRole("result", "guard_bound", "SELECT ON guard_schema_migrations,guard_operation_intents,guard_permits,guard_permit_authority_evidence,guard_execution_audit,guard_operation_unknown_events", "SELECT,INSERT ON guard_known_read_results", "UPDATE (state) ON guard_operation_intents")
 	}
 	if err := postgres.VerifyPermitRoleSeparation(ctx, admin, "guard_bound", f.Issuer.Role, f.Claimer.Role); err != nil {
 		t.Fatal(err)
@@ -213,7 +223,7 @@ func (r *fixtureMetricsCredentialRegistry) ReadCurrentCredential(ctx context.Con
 	return executorpep.CredentialObservation{Scope: r.scope, Revision: r.revision, ValidUntil: time.Now().Add(10 * time.Second)}, nil
 }
 
-func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composedBoundFixture, reader *postgres.OriginalIdentityCandidateReader, resolver *SPIFFEMTLSResolver, verifier *ComposedRunVerifier, principal Principal, operation string) {
+func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composedBoundFixture, reader *postgres.OriginalIdentityCandidateReader, resolver *SPIFFEMTLSResolver, verifier *ComposedRunVerifier, principal Principal, operation string, runtimeCA *x509.Certificate, publish func(http.Handler)) {
 	t.Helper()
 	if cfg.Metrics == nil {
 		t.Fatal("explicit isolated metrics roles required")
@@ -565,17 +575,36 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	// necessary gate, not a general dispatch interface. Only one exact query
 	// against the isolated numeric-loopback Prometheus may follow it.
 	promOrigin := policy.PromOrigin
-	receiptPath := filepath.Join(t.TempDir(), "metrics-receipt.json")
+	receiptPath := localMetricsReceiptFixturePath(t)
 	providerPublic, providerKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	attempt := provider.Attempt{ProviderID: "isolated-prometheus-read", TenantID: principal.TenantID, OperationID: operation, PermitID: permit.PermitID, AttemptID: intent.AttemptID, ActionHash: hash}
 	attempt.IdempotencyKey = provider.ExpectedIdempotencyKey(attempt)
+	knownMode := f.Result.Role != ""
+	metricsScope := provider.LocalMetricsScope{Attempt: attempt, Origin: promOrigin}
 	var effectMu sync.Mutex
 	executorRoots := x509.NewCertPool()
 	executorRoots.AddCert(executorRoot)
 	gateServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The actual known-mode provider checks the same resolved PEP
+		// both before reservation and immediately before the read. Do
+		// not add a redundant third full live check in this fixture
+		// wrapper; the ordinary probe and historical lane still use it.
+		if knownMode && r.URL.Path == "/execute" {
+			effectMu.Lock()
+			defer effectMu.Unlock()
+			start := time.Now()
+			if err := provider.ExecuteLocalMetricsReadOnce(r.Context(), metricsScope, receiptPath, providerKey, gate, r.TLS, resolved); err != nil {
+				t.Logf("actual local metrics read denied after %s: %v", time.Since(start), err)
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			t.Logf("actual local metrics read ACK after %s", time.Since(start))
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if err := gate.Check(r.Context(), r.TLS, permit.PermitID, intent.AttemptID, resolved); err != nil {
 			t.Logf("pre-effect gate denied: %v", err)
 			w.WriteHeader(http.StatusForbidden)
@@ -631,12 +660,20 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	gateServer.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: executorRoots, Certificates: []tls.Certificate{newTestTLSLeaf(t, ca, caSigner, false, "")}}
 	gateServer.StartTLS()
 	t.Cleanup(gateServer.Close)
-	executorClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{executorCert}}}, Timeout: 20 * time.Second}
+	executorTimeout := 20 * time.Second
+	if knownMode {
+		executorTimeout = 35 * time.Second // bounded transport wait; does not extend Permit or evidence
+	}
+	executorClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{executorCert}}}, Timeout: executorTimeout}
 	t.Cleanup(executorClient.CloseIdleConnections)
 	wrongClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{wrongCert}}}, Timeout: 20 * time.Second}
 	t.Cleanup(wrongClient.CloseIdleConnections)
 	post(wrongClient, gateServer.URL, "/", struct{}{}, http.StatusForbidden) // same identity, different leaf
-	post(executorClient, gateServer.URL, "/", struct{}{}, http.StatusNoContent)
+	if !knownMode {
+		// In the positive lane the actual provider itself must pass the
+		// same two PEP checks; a third successful probe is redundant.
+		post(executorClient, gateServer.URL, "/", struct{}{}, http.StatusNoContent)
+	}
 	if !formalRegistry {
 		registry.mu.Lock()
 		registry.active = false
@@ -648,23 +685,86 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 		registry.revision++
 		registry.mu.Unlock()
 	}
-	// Real mTLS request. No positive HTTP response is received: the fixture
-	// deliberately drops its ACK only after the actual query receipt is fsynced.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gateServer.URL+"/execute", strings.NewReader("{}"))
-	if err != nil {
-		t.Fatal(err)
+	var knownStore *postgres.KnownReadResultStore
+	var knownFact postgres.KnownReadResult
+	if knownMode {
+		post(executorClient, gateServer.URL, "/execute", struct{}{}, http.StatusNoContent)
+		post(executorClient, gateServer.URL, "/execute", struct{}{}, http.StatusConflict)
+		verified, err := provider.NewLocalMetricsReceiptVerifier(metricsScope, providerPublic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restricted, err := postgres.NewWithTrustedSchema(pool(f.Result), cfg.Schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		knownStore, err = postgres.NewKnownReadResultStore(restricted, f.Result.Role, f.ResultPin, verified)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inspector := provider.LocalMetricsReceiptInspector{Path: receiptPath}
+		knownFact, err = knownStore.Complete(ctx, attempt, inspector)
+		if err != nil {
+			t.Fatalf("known read commit: %v", err)
+		}
+		replay, err := knownStore.Complete(ctx, attempt, inspector)
+		if err != nil || replay.EvidenceDigest != knownFact.EvidenceDigest || !replay.RecordedAt.Equal(knownFact.RecordedAt) {
+			t.Fatalf("known read replay: %v", err)
+		}
+		got, err := knownStore.Read(ctx, attempt)
+		if err != nil || got.EvidenceDigest != knownFact.EvidenceDigest {
+			t.Fatalf("known read independent read: %v", err)
+		}
+		post(executorClient, gateServer.URL, "/", struct{}{}, http.StatusForbidden)
+		publish(NewLocalKnownReadResultHandler(runtimeSPIFFE, runtimeCA, attempt, resolved, knownStore, verified, auth))
+		bridge := os.Getenv("GUARD_COMPOSED_RUNTIME_BRIDGE_DIR")
+		if !filepath.IsAbs(bridge) {
+			t.Fatal("required Runtime result bridge")
+		}
+		tmp := filepath.Join(bridge, "guard-known-read-ready.tmp")
+		if err = os.WriteFile(tmp, []byte(operation), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Rename(tmp, filepath.Join(bridge, "guard-known-read-ready")); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(bridge, "runtime-known-read-committed")
+		for ctx.Err() == nil {
+			b, e := os.ReadFile(marker)
+			if e == nil {
+				if string(b) != operation {
+					t.Fatal("wrong Runtime result reference")
+				}
+				break
+			}
+			if !os.IsNotExist(e) {
+				t.Fatal(e)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if ctx.Err() != nil {
+			t.Fatal("Runtime did not commit known read")
+		}
+		t.Logf("GUARD_KNOWN_READ_RESULT_PASS run=%s operation=%s attempt=%s evidence=%s normal_ack=true durable_success=true provider_reads=1", resolved.RunID, operation, attempt.AttemptID, knownFact.EvidenceDigest)
+	} else {
+		// Real mTLS request. No positive HTTP response is received: the fixture
+		// deliberately drops its ACK only after the actual query receipt is fsynced.
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, gateServer.URL+"/execute", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := executorClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			t.Fatalf("expected lost result ACK, got %d", resp.StatusCode)
+		}
+		if _, err = os.Stat(receiptPath); err != nil {
+			t.Fatal("lost ACK before provider receipt")
+		}
+		// Repeated transport request must not execute the provider read again.
+		post(executorClient, gateServer.URL, "/execute", struct{}{}, http.StatusConflict)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := executorClient.Do(req)
-	if err == nil {
-		resp.Body.Close()
-		t.Fatalf("expected lost result ACK, got %d", resp.StatusCode)
-	}
-	if _, err = os.Stat(receiptPath); err != nil {
-		t.Fatal("lost ACK before provider receipt")
-	}
-	// Repeated transport request must not execute the provider read again.
-	post(executorClient, gateServer.URL, "/execute", struct{}{}, http.StatusConflict)
 	if formalRegistry {
 		tmp := filepath.Join(syncDir, "formal-executor-revoke.tmp")
 		if err := os.WriteFile(tmp, []byte(operation), 0600); err != nil {
@@ -685,8 +785,33 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	revoke := riskauthority.RevokeRequest{SchemaVersion: riskauthority.RevokeRequestSchemaV1, TenantID: principal.TenantID, DecisionID: riskID, ExpectedRevision: revision, ReasonDigest: hex.EncodeToString(evidenceDigest[:])}
 	post(clientFor(tenantPrefix+riskauthority.RoleRiskRevoker), riskOrigin, riskauthority.RevokePath, revoke, http.StatusOK)
 	post(executorClient, gateServer.URL, "/", struct{}{}, http.StatusForbidden)
-	if _, err = service.Issue(ctx, resolved); !errors.Is(err, issuer.ErrDenied) {
+	if knownMode {
+		// The Run is already SUCCEEDED: the composed Runtime authority
+		// terminates the request before the risk layer is consulted.
+		// Independently verify the actual risk revocation, then insist
+		// specifically on terminal authority denial and an empty Permit.
+		riskBinding := issuer.ReviewBinding{TenantID: principal.TenantID, OperationID: operation, ActionHash: hash, PolicyVersion: resolved.PolicyVersion}
+		if _, err = riskReader.ReadCurrentRisk(ctx, riskBinding, revision); !errors.Is(err, issuer.ErrDenied) {
+			t.Fatalf("terminal risk source not independently revoked: %v", err)
+		}
+		reissued, issueErr := service.Issue(ctx, resolved)
+		if reissued.PermitID != "" || !errors.Is(issueErr, ErrForbidden) {
+			t.Fatalf("terminal Run did not deny Permit replay: %v", issueErr)
+		}
+		t.Log("GUARD_TERMINAL_RISK_AND_RUNTIME_DENIAL_PASS independent_risk_denied=true original_run_denied=true permit_empty=true")
+	} else if _, err = service.Issue(ctx, resolved); !errors.Is(err, issuer.ErrDenied) {
 		t.Fatalf("risk-revoked Permit replay: %v", err)
+	}
+	if knownMode {
+		got, err := knownStore.Read(ctx, attempt)
+		if err != nil || got.EvidenceDigest != knownFact.EvidenceDigest {
+			t.Fatalf("revocation erased actual historical read: %v", err)
+		}
+		if _, err = claimStore.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved); !errors.Is(err, postgres.ErrPermitAlreadyClaimed) {
+			t.Fatalf("terminal allowed redispatch: %v", err)
+		}
+		t.Logf("GUARD_SAME_RUN_METRICS_PERMIT_PASS run=%s operation=%s permit=%s attempt=%s approval=postgres_mtls risk=signed_postgres_mtls claim=once gate=mtls revoked=denied actual_local_registry=%t read_only=true production=false", resolved.RunID, operation, permit.PermitID, intent.AttemptID, formalRegistry)
+		return
 	}
 	reconcileStore, err := postgres.NewWithTrustedSchema(pool(f.Reconcile), cfg.Schema)
 	if err != nil {
@@ -735,4 +860,23 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	}
 	t.Logf("GUARD_SAME_RUN_METRICS_READ_RECONCILED run=%s operation=%s attempt=%s observation=%s result=EFFECT_OBSERVED ledger=UNKNOWN ack_lost=true provider_reads=1 result_published=false", resolved.RunID, operation, intent.AttemptID, observation.ObservationID)
 	t.Logf("GUARD_SAME_RUN_METRICS_PERMIT_PASS run=%s operation=%s permit=%s attempt=%s approval=postgres_mtls risk=signed_postgres_mtls claim=once gate=mtls revoked=denied actual_local_registry=%t read_only=true production=false", resolved.RunID, operation, permit.PermitID, intent.AttemptID, formalRegistry)
+}
+
+// Go's nested testing.TempDir is created with mode 0777 before umask.
+// An attempt journal needs a private, owner-only parent independent of umask.
+func localMetricsReceiptFixturePath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(t.TempDir(), "private-attempt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "metrics-receipt.json")
+}
+
+func TestLocalMetricsReceiptFixturePrivateDirectory(t *testing.T) {
+	path := localMetricsReceiptFixturePath(t)
+	info, err := os.Stat(filepath.Dir(path))
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Fatal("attempt journal parent must be owner-only (0700)")
+	}
 }

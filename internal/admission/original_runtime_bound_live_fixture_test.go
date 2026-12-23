@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -160,4 +161,54 @@ func TestIsolatedBoundAdmissionPostgresFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("GUARD_BOUND_ADMISSION_ISOLATED_FIXTURE_PASS separate_database=true independent_login=true temp=denied registered=false production=false")
+}
+
+// The explicit result profile must not change the original restricted
+// admission adapter or same-key replay. This uses real independent logins.
+func TestKnownReadProfilePreservesBoundAdmission(t *testing.T) {
+	schema, writerRole, readerRole, admin, writer, reader := isolatedBoundAdmissionPostgres(t)
+	ctx := context.Background()
+	if _, err := postgres.InstallKnownReadResultCandidate(ctx, admin, schema); err != nil {
+		t.Fatal(err)
+	}
+	w, err := postgres.NewOriginalIdentityCandidateWriter(writer, schema, writerRole, readerRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := postgres.NewOriginalIdentityCandidateReader(reader, schema, writerRole, readerRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := postgres.OriginalRuntimeIdentity{SchemaVersion: "guard.original-runtime-identity.v1", TenantID: "tenant-wire", SubjectID: "subject-wire", ActorID: "actor-wire", WorkloadID: "workload-wire", ServiceID: "agent-runtime", SPIFFEID: runtimeSPIFFE, TrustRootSHA256: strings.Repeat("a", 64)}
+	raw := []byte(goodBody())
+	// Reproduce the actual 503 reported by the composed driver: granting
+	// a third result role direct SELECT on original identity violates the
+	// existing exact writer/reader allowlist. The result FK enforces identity
+	// existence without granting direct access to that private ledger.
+	probe := fmt.Sprintf("guard_result_probe_%d", time.Now().UnixNano())
+	if _, err := admin.ExecContext(ctx, "CREATE ROLE "+probe+" NOLOGIN"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec("DROP OWNED BY " + probe); _, _ = admin.Exec("DROP ROLE " + probe) })
+	if _, err := admin.ExecContext(ctx, "GRANT SELECT ON guard_original_runtime_identities TO "+probe); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.AcceptOriginalIdentity(ctx, id, "bound-known-profile", raw); !errors.Is(err, postgres.ErrOriginalIdentityRoleUnsafe) {
+		t.Fatalf("third identity reader did not reproduce admission refusal: %v", err)
+	}
+	if _, err := admin.ExecContext(ctx, "REVOKE SELECT ON guard_original_runtime_identities FROM "+probe); err != nil {
+		t.Fatal(err)
+	}
+	first, created, err := w.AcceptOriginalIdentity(ctx, id, "bound-known-profile", raw)
+	if err != nil || !created {
+		t.Fatalf("first admitted: %v %v", created, err)
+	}
+	second, created, err := w.AcceptOriginalIdentity(ctx, id, "bound-known-profile", raw)
+	if err != nil || created || second != first {
+		t.Fatalf("exact replay: %v %v", created, err)
+	}
+	got, identity, err := r.ReadOriginalIdentity(ctx, id.TenantID, first.OperationID)
+	if err != nil || identity != id || string(got.Raw) != string(raw) {
+		t.Fatalf("independent read %v", err)
+	}
 }

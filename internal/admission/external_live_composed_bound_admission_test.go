@@ -81,6 +81,9 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 	timeout := 45 * time.Second
 	if cfg.Metrics != nil {
 		timeout = 100 * time.Second
+		if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+			timeout = 160 * time.Second // test coordination only; no authority TTL change
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -145,8 +148,16 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 		if phase == "verified" {
 			next := handler
 			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				began := time.Now()
+				if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+					t.Log("actual Guard admission HTTP request started")
+				}
 				buf := httptest.NewRecorder()
 				next.ServeHTTP(buf, r)
+				if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+					t.Logf("actual Guard admission HTTP status=%d elapsed=%s", buf.Code, time.Since(began))
+				}
+
 				if buf.Code == http.StatusCreated && dropped.CompareAndSwap(false, true) {
 					panic(http.ErrAbortHandler)
 				}
@@ -160,6 +171,21 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 			})
 		}
 	}
+	// Always store the same concrete wrapper type in the atomic slot.
+	type localResultHandler struct{ h http.Handler }
+	var resultSlot atomic.Pointer[localResultHandler]
+	next := handler
+	handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, LocalKnownReadResultPath) {
+			if result := resultSlot.Load(); result != nil {
+				result.h.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 	server, err := newVerifiedGuardMTLSHTTPServer("127.0.0.1:0", handler, serverCert, clientRoots)
 	if err != nil {
 		t.Fatal(err)
@@ -309,7 +335,7 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 		verify(id)
 		qualifyOriginalIdentityReviewSource(t, ctx, source, resolver, clientCA, verifier, principal, submission, id, phase)
 		if cfg.Metrics != nil {
-			qualifySameRunMetricsPermit(t, ctx, cfg, source, resolver, verifier, principal, id)
+			qualifySameRunMetricsPermit(t, ctx, cfg, source, resolver, verifier, principal, id, clientCA, func(h http.Handler) { resultSlot.Store(&localResultHandler{h}) })
 		}
 		file, err := os.OpenFile(receiptPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {
@@ -513,7 +539,14 @@ func qualifyOriginalIdentityReviewSource(t *testing.T, ctx context.Context, read
 		if _, err := newOriginalIdentityReviewActionSource(reader, resolver, verifyOnly); !errors.Is(err, ErrAuthorityUnavailable) {
 			t.Fatal("error-only capability authority must not resolve review")
 		}
-		qualifyReviewCapabilityDrift(t, ctx, reader, resolver, verifier, principal, submission, accepted, run, observed)
+		// The independent unknown lane runs the five synthetic drift
+		// cases. Do not exhaust the real, short-lived evidence budget by
+		// rerunning those same fixture-only cases before the normal read.
+		// Actual live reviewer, wrong-leaf, permit and revoked-source
+		// checks still run on the positive lane.
+		if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") != "1" {
+			qualifyReviewCapabilityDrift(t, ctx, reader, resolver, verifier, principal, submission, accepted, run, observed)
+		}
 		t.Logf("GUARD_ORIGINAL_REVIEW_SOURCE_CANDIDATE_PASS phase=verified run=%s operation=%s identity=attested authority=live acp_full_release_binding=live distinct_transport=true candidate_route=fixture_only residual_callback=absent executor=not_verified evidence=verified mismatches=denied wrong_policy=denied production=false", submission.RunID, operation)
 	case "revoked":
 		expectDenied(source, accepted)
