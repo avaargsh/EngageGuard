@@ -51,6 +51,14 @@ type metricsPermitFixture struct {
 
 func provisionMetricsPermitFixture(t *testing.T, admin *sql.DB, base *pgx.ConnConfig, asDSN func(*pgx.ConnConfig) string) *metricsPermitFixture {
 	t.Helper()
+	return provisionMetricsPermitFixtureWithPin(t, admin, base, asDSN, "")
+}
+
+// A literal owner-install test already has an independently attested v21
+// catalog pin. Reuse the same least-privilege role grants, without rerunning
+// the deliberately non-idempotent owner migration.
+func provisionMetricsPermitFixtureWithPin(t *testing.T, admin *sql.DB, base *pgx.ConnConfig, asDSN func(*pgx.ConnConfig) string, installedPin string) *metricsPermitFixture {
+	t.Helper()
 	ctx := context.Background()
 	run := func(q string) {
 		t.Helper()
@@ -100,9 +108,13 @@ func provisionMetricsPermitFixture(t *testing.T, admin *sql.DB, base *pgx.ConnCo
 		Reconcile:      newRole("reconcile", "guard_bound", "SELECT ON guard_permits,guard_operation_intents,guard_execution_audit,guard_operation_unknown_events,guard_provider_observations", "UPDATE (state) ON guard_operation_intents", "INSERT ON guard_operation_unknown_events,guard_provider_observations"),
 	}
 	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
-		pin, err := postgres.InstallKnownReadResultCandidate(ctx, admin, "guard_bound")
-		if err != nil {
-			t.Fatal(err)
+		pin := installedPin
+		if pin == "" {
+			var err error
+			pin, err = postgres.InstallKnownReadResultCandidate(ctx, admin, "guard_bound")
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		f.ResultPin = pin
 		f.Result = newRole("result", "guard_bound", "SELECT ON guard_schema_migrations,guard_operation_intents,guard_permits,guard_permit_authority_evidence,guard_execution_audit,guard_operation_unknown_events", "SELECT,INSERT ON guard_known_read_results", "UPDATE (state) ON guard_operation_intents")
@@ -165,46 +177,11 @@ type metricsIssueSource struct {
 }
 
 func (s metricsIssueSource) VerifyIssue(ctx context.Context, input action.ActionRequest) (issuer.Authorization, error) {
-	var zero issuer.Authorization
-	if !s.policy.evaluate(input) || !time.Now().Before(s.validUntil) {
-		return zero, issuer.ErrDenied
+	if !s.policy.evaluate(input) {
+		return issuer.Authorization{}, issuer.ErrDenied
 	}
-	accepted, err := s.source.ReadAcceptedSubmission(ctx, s.policy.Tenant, s.policy.Operation)
-	if err != nil {
-		return zero, err
-	}
-	resolved, err := s.source.ResolveReviewAction(ctx, accepted)
-	if err != nil {
-		return zero, err
-	}
-	if !s.policy.evaluate(resolved) {
-		return zero, issuer.ErrDenied
-	}
-	_, principal, err := s.source.readBound(ctx, accepted)
-	if err != nil {
-		return zero, err
-	}
-	submission, err := action.ParseActionSubmission(accepted.Raw)
-	if err != nil {
-		return zero, issuer.ErrDenied
-	}
-	observed, err := s.source.verifier.verifySubmission(ctx, principal, submission, true)
-	if err != nil {
-		return zero, err
-	}
-	if observed.Capability.ContractSHA256 != resolved.Capability.ContractSHA256 ||
-		observed.Capability.SubjectID != resolved.SubjectID || observed.Capability.ToolBindingDigest != resolved.ToolBindingDigest ||
-		observed.Capability.PolicyRevision != resolved.PolicyVersion || observed.Capability.Audience != resolved.Audience {
-		return zero, issuer.ErrDenied
-	}
-	return issuer.Authorization{TenantID: resolved.TenantID, RunID: resolved.RunID,
-		RuntimeAttemptID: observed.Execution.RunAttemptID, TurnID: observed.Execution.TurnID,
-		ApprovalRef: s.approvalRef, RiskRevision: s.riskRevision, DecisionID: resolved.DecisionID,
-		PlanID: resolved.PlanID, PlanHash: resolved.PlanHash, StepID: resolved.StepID,
-		CapabilityID: resolved.Capability.ID, CapabilityVersion: resolved.Capability.Version,
-		CapabilityContractSHA256: resolved.Capability.ContractSHA256, ActionHash: s.policy.ActionHash,
-		ToolBindingDigest: resolved.ToolBindingDigest, PolicyVersion: resolved.PolicyVersion,
-		Audience: resolved.Audience, ValidUntil: s.validUntil}, nil
+	actual := localMetricsIssueSource{source: s.source, pin: LocalMetricsPin{Tenant: s.policy.Tenant, Operation: s.policy.Operation, ActionHash: s.policy.ActionHash, ApprovalRef: s.approvalRef, RiskRevision: s.riskRevision, ValidUntil: s.validUntil}}
+	return actual.VerifyIssue(ctx, input)
 }
 
 type fixtureMetricsCredentialRegistry struct {

@@ -30,8 +30,14 @@ func NewMTLSHTTPServer(address string, admissionHandler http.Handler, certificat
 	// pipeline or use an SPIFFE identity verified by an unpinned CA.
 	guardHandler, ok := admissionHandler.(*handler)
 	if !ok || guardHandler == nil || nilAuthority(guardHandler.resolver) ||
-		nilAuthority(guardHandler.verifier) || nilAuthority(guardHandler.store) {
+		nilAuthority(guardHandler.verifier) {
 		return nil, errors.New("Guard mTLS endpoint requires a complete admission handler")
+	}
+	// A strict bound admission persists the original authenticated identity
+	// via its own store. Never allow an ambiguous or legacy fallback.
+	if (guardHandler.strict && (nilAuthority(guardHandler.bound) || !nilAuthority(guardHandler.store))) ||
+		(!guardHandler.strict && (nilAuthority(guardHandler.store) || !nilAuthority(guardHandler.bound))) {
+		return nil, errors.New("Guard mTLS endpoint requires exactly one admission storage mode")
 	}
 	spiffeResolver, ok := guardHandler.resolver.(*SPIFFEMTLSResolver)
 	if !ok || spiffeResolver == nil || len(spiffeResolver.trustedRootPins) == 0 {
