@@ -343,3 +343,35 @@ func TestMTLSHTTPServerRejectsTypedNilGuardDependencies(t *testing.T) {
 		})
 	}
 }
+
+// The strict local profile uses the original-identity adapter, not the
+// legacy acceptance store. The actual server constructor must accept this
+// mode without allowing a nil or mixed-mode fallback.
+func TestMTLSServerStrictBoundAdmission(t *testing.T) {
+	serverCA, key, _ := newTestTransportCA(t)
+	cert := newTestTLSLeaf(t, serverCA, key, false, "")
+	clientCA, _, roots := newTestTransportCA(t)
+	resolver, err := NewSPIFFEMTLSResolver("platform.example", map[string]Principal{runtimeSPIFFE: boundRuntime()}, clientCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := &fakeVerifier{}
+	writer := &boundAdmissionFixture{}
+	h := newBoundAdmissionCandidateHandler(resolver, verifier, writer)
+	server, err := NewMTLSHTTPServer("127.0.0.1:0", h, cert, roots)
+	if err != nil {
+		t.Fatalf("strict bound actual server rejected: %v", err)
+	}
+	_ = server.Close()
+	for _, bad := range []*handler{
+		{resolver: resolver, verifier: verifier, strict: true},
+		{resolver: resolver, verifier: verifier, strict: true, store: &fakeStore{}},
+		{resolver: resolver, verifier: verifier, strict: true, store: &fakeStore{}, bound: writer},
+		{resolver: resolver, verifier: verifier, bound: writer},
+	} {
+		if srv, err := NewMTLSHTTPServer("127.0.0.1:0", bad, cert, roots); err == nil {
+			_ = srv.Close()
+			t.Fatal("empty or ambiguous admission storage reached server")
+		}
+	}
+}
