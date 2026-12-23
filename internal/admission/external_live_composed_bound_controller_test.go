@@ -65,6 +65,14 @@ func TestExternalLiveBoundAdmissionController(t *testing.T) {
 	if os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT") == "1" {
 		config.Metrics = provisionMetricsPermitFixture(t, admin, writerConfig, asDSN)
 	}
+	if bin := os.Getenv("GUARD_LITERAL_COMPOSED_BIN"); bin != "" {
+		if !filepath.IsAbs(bin) || config.Metrics == nil || os.Getenv("GUARD_EXTERNAL_KNOWN_READ") != "1" {
+			t.Fatal("literal Guard mode requires exact isolated known read fixture")
+		}
+		config.LiteralGuardBin = bin
+		config.LiteralGuardFull = os.Getenv("GUARD_LITERAL_COMPOSED_FULL") == "1"
+	}
+
 	write(config.ClientCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))
 	var chain []byte
 	for _, der := range client.Certificate {
