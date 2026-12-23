@@ -17,6 +17,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"github.com/avaargsh/EngageGuard/internal/provider"
 	"io"
@@ -337,7 +338,11 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	const reviewerSPIFFE = "spiffe://platform.example/reviewer/isolated-metrics-reviewer"
 	const unauthorizedSPIFFE = "spiffe://platform.example/reviewer/isolated-metrics-other"
 	reviewer := approval.Principal{TenantID: principal.TenantID, ActorID: "isolated-metrics-reviewer"}
-	reviewAccess := fixtureMetricsReviewer{reviewer, operation, hash}
+	var reviewAccess ReviewerPermissionSource = fixtureMetricsReviewer{reviewer, operation, hash}
+	var afterApproval func()
+	if os.Getenv("GUARD_COMPOSED_FORMAL_REVIEWER") == "1" {
+		reviewAccess, afterApproval = actualFormalReviewerAccess(t, ctx, source, resolved, hash)
+	}
 	reviewAuth, err := NewComposedReviewAuthority(source, source, reviewAccess)
 	if err != nil {
 		t.Fatal(err)
@@ -462,6 +467,9 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	if err != nil || approved.Reviewer != reviewer.ActorID || approved.Revision != 2 {
 		t.Fatalf("approval read-back: %v", err)
 	}
+	if afterApproval != nil {
+		afterApproval()
+	}
 	permit, err := service.Issue(ctx, resolved)
 	if err != nil {
 		t.Fatalf("exact same-Run Permit issue: %v", err)
@@ -488,8 +496,59 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 
 	const executorID = "spiffe://platform.example/ns/engageguard/sa/metrics-executor"
 	executorCert := newTestTLSLeaf(t, ca, caSigner, true, executorID)
-	scope := executorpep.CredentialScope{Credential: executorpep.ExecutorCredential{SPIFFEID: executorID, LeafSHA256: sha256.Sum256(executorCert.Certificate[0]), TrustRootSHA256: sha256.Sum256(ca.Raw)}, TenantID: principal.TenantID, Audience: resolved.Audience, ToolBindingDigest: resolved.ToolBindingDigest}
+	wrongCert := newTestTLSLeaf(t, ca, caSigner, true, executorID)
+	executorRoot := ca
+	var actualRegistry executorpep.CredentialAuthority
+	formalRegistry := os.Getenv("GUARD_COMPOSED_FORMAL_REVIEWER") == "1"
+	syncDir := os.Getenv("GUARD_COMPOSED_SYNC_DIR")
+	if formalRegistry {
+		// Certificates and lifecycle record are provisioned by the
+		// independent local ACP operator fixture, not synthesized by PEP.
+		rootPEM, err := os.ReadFile(filepath.Join(syncDir, "formal-executor-ca.pem"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, rest := pem.Decode(rootPEM)
+		if block == nil || len(bytes.TrimSpace(rest)) != 0 {
+			t.Fatal("invalid executor root")
+		}
+		executorRoot, err = x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		executorCert, err = tls.LoadX509KeyPair(filepath.Join(syncDir, "formal-executor.pem"), filepath.Join(syncDir, "formal-executor.key"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrongCert, err = tls.LoadX509KeyPair(filepath.Join(syncDir, "formal-wrong-executor.pem"), filepath.Join(syncDir, "formal-wrong-executor.key"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		acpCA, err := os.ReadFile(os.Getenv("GUARD_COMPOSED_ACP_ROOTS"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		acpRoots := x509.NewCertPool()
+		if !acpRoots.AppendCertsFromPEM(acpCA) {
+			t.Fatal("ACP credential registry root missing")
+		}
+		acpCert, err := tls.LoadX509KeyPair(os.Getenv("GUARD_COMPOSED_ACP_CERT"), os.Getenv("GUARD_COMPOSED_ACP_KEY"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := NewExecutorCredentialClient(os.Getenv("GUARD_COMPOSED_ACP_ORIGIN"), os.Getenv("GUARD_COMPOSED_ACP_PEER"), principal.TenantID, acpRoots, acpCert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.CloseIdleConnections)
+		actualRegistry = client
+	}
+	scope := executorpep.CredentialScope{Credential: executorpep.ExecutorCredential{SPIFFEID: executorID, LeafSHA256: sha256.Sum256(executorCert.Certificate[0]), TrustRootSHA256: sha256.Sum256(executorRoot.Raw)}, TenantID: principal.TenantID, Audience: resolved.Audience, ToolBindingDigest: resolved.ToolBindingDigest}
 	registry := &fixtureMetricsCredentialRegistry{scope: scope, active: true, revision: 1}
+	var credentialAuthority executorpep.CredentialAuthority = registry
+	if formalRegistry {
+		credentialAuthority = actualRegistry
+	}
 	preflight, err := postgres.NewApprovalBoundPreEffectLedger(preflightStore)
 	if err != nil {
 		t.Fatal(err)
@@ -498,7 +557,7 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	if err != nil {
 		t.Fatal(err)
 	}
-	gate, err := executorpep.NewResolvedGate(executorpep.ResolvedBinding{Binding: executorpep.Binding{ExecutorSPIFFEID: executorID, TenantID: principal.TenantID, Audience: resolved.Audience, ClientRoot: ca}, ToolBindingDigest: resolved.ToolBindingDigest}, preflight, live, registry)
+	gate, err := executorpep.NewResolvedGate(executorpep.ResolvedBinding{Binding: executorpep.Binding{ExecutorSPIFFEID: executorID, TenantID: principal.TenantID, Audience: resolved.Audience, ClientRoot: executorRoot}, ToolBindingDigest: resolved.ToolBindingDigest}, preflight, live, credentialAuthority)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,7 +573,9 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	attempt := provider.Attempt{ProviderID: "isolated-prometheus-read", TenantID: principal.TenantID, OperationID: operation, PermitID: permit.PermitID, AttemptID: intent.AttemptID, ActionHash: hash}
 	attempt.IdempotencyKey = provider.ExpectedIdempotencyKey(attempt)
 	var effectMu sync.Mutex
-	gateServer := serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	executorRoots := x509.NewCertPool()
+	executorRoots.AddCert(executorRoot)
+	gateServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := gate.Check(r.Context(), r.TLS, permit.PermitID, intent.AttemptID, resolved); err != nil {
 			t.Logf("pre-effect gate denied: %v", err)
 			w.WriteHeader(http.StatusForbidden)
@@ -567,19 +628,26 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 		// Lost ACK after the independently signed read result is preserved.
 		panic(http.ErrAbortHandler)
 	}))
+	gateServer.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: executorRoots, Certificates: []tls.Certificate{newTestTLSLeaf(t, ca, caSigner, false, "")}}
+	gateServer.StartTLS()
+	t.Cleanup(gateServer.Close)
 	executorClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{executorCert}}}, Timeout: 20 * time.Second}
 	t.Cleanup(executorClient.CloseIdleConnections)
-	post(clientFor(executorID), gateServer.URL, "/", struct{}{}, http.StatusForbidden) // same identity, different leaf
+	wrongClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{wrongCert}}}, Timeout: 20 * time.Second}
+	t.Cleanup(wrongClient.CloseIdleConnections)
+	post(wrongClient, gateServer.URL, "/", struct{}{}, http.StatusForbidden) // same identity, different leaf
 	post(executorClient, gateServer.URL, "/", struct{}{}, http.StatusNoContent)
-	registry.mu.Lock()
-	registry.active = false
-	registry.revision++
-	registry.mu.Unlock()
-	post(executorClient, gateServer.URL, "/", struct{}{}, http.StatusForbidden)
-	registry.mu.Lock()
-	registry.active = true
-	registry.revision++
-	registry.mu.Unlock()
+	if !formalRegistry {
+		registry.mu.Lock()
+		registry.active = false
+		registry.revision++
+		registry.mu.Unlock()
+		post(executorClient, gateServer.URL, "/", struct{}{}, http.StatusForbidden)
+		registry.mu.Lock()
+		registry.active = true
+		registry.revision++
+		registry.mu.Unlock()
+	}
 	// Real mTLS request. No positive HTTP response is received: the fixture
 	// deliberately drops its ACK only after the actual query receipt is fsynced.
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gateServer.URL+"/execute", strings.NewReader("{}"))
@@ -597,6 +665,23 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	}
 	// Repeated transport request must not execute the provider read again.
 	post(executorClient, gateServer.URL, "/execute", struct{}{}, http.StatusConflict)
+	if formalRegistry {
+		tmp := filepath.Join(syncDir, "formal-executor-revoke.tmp")
+		if err := os.WriteFile(tmp, []byte(operation), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(syncDir, "formal-executor-revoke")); err != nil {
+			t.Fatal(err)
+		}
+		if string(waitFormalReviewerMarker(t, ctx, filepath.Join(syncDir, "formal-executor-revoked"))) != operation {
+			t.Fatal("wrong executor revocation receipt")
+		}
+		if _, err := actualRegistry.ReadCurrentCredential(ctx, scope); !errors.Is(err, executorpep.ErrLiveDenied) {
+			t.Fatalf("actual operator credential revocation not observed: %v", err)
+		}
+		post(executorClient, gateServer.URL, "/", struct{}{}, http.StatusForbidden)
+		t.Logf("GUARD_REAL_LOCAL_EXECUTOR_REGISTRY_PASS operation=%s actual_mtls=true wrong_leaf_denied=true owner_revoke_denied=true", operation)
+	}
 	revoke := riskauthority.RevokeRequest{SchemaVersion: riskauthority.RevokeRequestSchemaV1, TenantID: principal.TenantID, DecisionID: riskID, ExpectedRevision: revision, ReasonDigest: hex.EncodeToString(evidenceDigest[:])}
 	post(clientFor(tenantPrefix+riskauthority.RoleRiskRevoker), riskOrigin, riskauthority.RevokePath, revoke, http.StatusOK)
 	post(executorClient, gateServer.URL, "/", struct{}{}, http.StatusForbidden)
@@ -649,5 +734,5 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 		t.Fatalf("reconcile allowed redispatch: %v", err)
 	}
 	t.Logf("GUARD_SAME_RUN_METRICS_READ_RECONCILED run=%s operation=%s attempt=%s observation=%s result=EFFECT_OBSERVED ledger=UNKNOWN ack_lost=true provider_reads=1 result_published=false", resolved.RunID, operation, intent.AttemptID, observation.ObservationID)
-	t.Logf("GUARD_SAME_RUN_METRICS_PERMIT_PASS run=%s operation=%s permit=%s attempt=%s approval=postgres_mtls risk=signed_postgres_mtls claim=once gate=mtls revoked=denied fixture_reviewer_and_credential=true read_only=true production=false", resolved.RunID, operation, permit.PermitID, intent.AttemptID)
+	t.Logf("GUARD_SAME_RUN_METRICS_PERMIT_PASS run=%s operation=%s permit=%s attempt=%s approval=postgres_mtls risk=signed_postgres_mtls claim=once gate=mtls revoked=denied actual_local_registry=%t read_only=true production=false", resolved.RunID, operation, permit.PermitID, intent.AttemptID, formalRegistry)
 }
