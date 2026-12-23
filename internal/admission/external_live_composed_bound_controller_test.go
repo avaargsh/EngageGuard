@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -100,8 +101,15 @@ func TestExternalLiveBoundAdmissionController(t *testing.T) {
 	var ops, snapshots, identities, events, permits int
 	var id, submissionKey string
 	if err := admin.QueryRowContext(ctx, `SELECT operation_id::text,submission_key FROM guard_action_operations`).Scan(&id, &submissionKey); err != nil ||
-		id != string(receipt) || submissionKey != "composed-original-key" {
+		id != string(receipt) {
 		t.Fatal("unexpected final operation selector")
+	}
+	if os.Getenv("ACP_GUARD_RUNTIME_SUBMISSION") == "1" {
+		if !regexp.MustCompile(`^decision-step-[0-9a-f]{64}$`).MatchString(submissionKey) {
+			t.Fatal("expected Runtime-owned decision-step key")
+		}
+	} else if submissionKey != "composed-original-key" {
+		t.Fatal("unexpected legacy fixture key")
 	}
 	if err := admin.QueryRowContext(ctx, `SELECT
 		(SELECT count(*) FROM guard_action_operations),

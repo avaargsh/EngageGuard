@@ -2,6 +2,7 @@ package admission
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,7 +117,45 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 	}
 	serverCA, serverKey, roots := newTestTransportCA(t)
 	serverCert := newTestTLSLeaf(t, serverCA, serverKey, false, "")
-	server, err := newVerifiedGuardMTLSHTTPServer("127.0.0.1:0", newBoundAdmissionCandidateHandler(resolver, verifier, adapter), serverCert, clientRoots)
+	bridge := os.Getenv("GUARD_COMPOSED_RUNTIME_BRIDGE_DIR")
+	var dropped atomic.Bool
+	var handler http.Handler = newBoundAdmissionCandidateHandler(resolver, verifier, adapter)
+	if bridge != "" {
+		// Only the isolated test listener gets a pinned server SPIFFE URI.
+		// Drop the first real committed 201 before writing any HTTP response.
+		leaf, err := x509.ParseCertificate(serverCert.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer, err := url.Parse("spiffe://platform.example/ns/guard/sa/admission")
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf.URIs = []*url.URL{peer}
+		der, err := x509.CreateCertificate(rand.Reader, leaf, serverCA, leaf.PublicKey, serverKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverCert.Certificate[0] = der
+		if phase == "verified" {
+			next := handler
+			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				buf := httptest.NewRecorder()
+				next.ServeHTTP(buf, r)
+				if buf.Code == http.StatusCreated && dropped.CompareAndSwap(false, true) {
+					panic(http.ErrAbortHandler)
+				}
+				for k, vs := range buf.Header() {
+					for _, v := range vs {
+						w.Header().Add(k, v)
+					}
+				}
+				w.WriteHeader(buf.Code)
+				_, _ = w.Write(buf.Body.Bytes())
+			})
+		}
+	}
+	server, err := newVerifiedGuardMTLSHTTPServer("127.0.0.1:0", handler, serverCert, clientRoots)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +180,15 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 	if err != nil {
 		t.Fatal(err)
 	}
-	const key = "composed-original-key"
+	key := "composed-original-key"
+	if bridge != "" {
+		turn := os.Getenv("GUARD_COMPOSED_TURN_ID")
+		if !filepath.IsAbs(bridge) || !canonicalSafetyRunID.MatchString(turn) {
+			t.Fatal("invalid Runtime bridge scope")
+		}
+		h := sha256.Sum256([]byte("runtime/decision-step/v1\x00" + submission.RunID + "\x00" + turn + "\x00" + submission.StepID))
+		key = "decision-step-" + hex.EncodeToString(h[:])
+	}
 	request := func(raw []byte, idempotencyKey string, want int) string {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+listener.Addr().String()+"/v1/action-submissions", strings.NewReader(string(raw)))
@@ -200,7 +248,46 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 	receiptPath := configPath + ".operation"
 	switch phase {
 	case "verified":
-		id := request(body, key, http.StatusCreated)
+		var id string
+		if bridge != "" {
+			// Send only test listener coordinates and the immutable selector.
+			// Runtime keeps its own database handle and Decision credential.
+			// The independently read Guard ledger, not this marker, is proof.
+			offer := struct {
+				Origin     string
+				CA         string
+				Submission json.RawMessage
+			}{"https://" + listener.Addr().String(), string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverCA.Raw})), body}
+			encoded, err := json.Marshal(offer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmp := filepath.Join(bridge, "guard-submission-offer.tmp")
+			if err := os.WriteFile(tmp, encoded, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp, filepath.Join(bridge, "guard-submission-offer")); err != nil {
+				t.Fatal(err)
+			}
+			ready := filepath.Join(bridge, "runtime-guard-linked")
+			for ctx.Err() == nil {
+				raw, err := os.ReadFile(ready)
+				if err == nil {
+					id = string(raw)
+					break
+				}
+				if !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			if !acceptedOperationID(id) || !dropped.Load() {
+				t.Fatal("Runtime did not recover actual committed Guard ACK loss")
+			}
+			t.Logf("GUARD_RUNTIME_SUBMISSION_LINK_PASS run=%s operation=%s exact_key=%s real_ack_loss=true", submission.RunID, id, key)
+		} else {
+			id = request(body, key, http.StatusCreated)
+		}
 		if replay := request(body, key, http.StatusOK); replay != id {
 			t.Fatal("same-key replay changed operation")
 		}
