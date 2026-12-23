@@ -222,6 +222,14 @@ func decodeSignature(value string) ([]byte, error) {
 }
 func (s *Service) now() time.Time { return s.cfg.Now().UTC() }
 
+// PostgreSQL timestamptz preserves an instant at microsecond precision, not
+// the signed JSON's original offset or sub-microsecond digits. Reject
+// unreconstructable signed timestamps before accepting immutable evidence.
+func canonicalSignedTime(value time.Time) bool {
+	return !value.IsZero() && value.Equal(value.Truncate(time.Microsecond)) &&
+		value.Format(time.RFC3339Nano) == value.UTC().Format(time.RFC3339Nano)
+}
+
 func (s *Service) RegisterPolicy(ctx context.Context, identity WorkloadIdentity, signed SignedPolicyManifest) error {
 	if s == nil || s.store == nil || ctx == nil || ctx.Err() != nil {
 		return ErrUnavailable
@@ -234,7 +242,7 @@ func (s *Service) RegisterPolicy(ctx context.Context, identity WorkloadIdentity,
 	if m.SchemaVersion != PolicySchemaV1 || !validTenant(m.TenantID) ||
 		!validToken(m.PolicyVersion) || !validDigest(m.PolicyDigest) ||
 		len(m.PolicyDocument) == 0 || len(m.PolicyDocument) > 64<<10 ||
-		digestBytes(m.PolicyDocument) != m.PolicyDigest || m.NotBefore.IsZero() ||
+		digestBytes(m.PolicyDocument) != m.PolicyDigest || !canonicalSignedTime(m.NotBefore) || !canonicalSignedTime(m.ExpiresAt) ||
 		!m.ExpiresAt.After(m.NotBefore) ||
 		!validEvaluatorSPIFFE(m.EvaluatorSPIFFE, s.cfg.TrustDomain, m.TenantID) {
 		return ErrDenied
@@ -293,7 +301,7 @@ func (s *Service) Evaluate(ctx context.Context, identity WorkloadIdentity, signe
 	}
 	now := s.now()
 	if now.IsZero() || now.Before(m.NotBefore) || !now.Before(m.ExpiresAt) ||
-		a.IssuedAt.IsZero() || a.IssuedAt.After(now) || a.IssuedAt.Before(m.NotBefore) ||
+		!canonicalSignedTime(a.IssuedAt) || !canonicalSignedTime(a.ExpiresAt) || a.IssuedAt.After(now) || a.IssuedAt.Before(m.NotBefore) ||
 		!a.ExpiresAt.After(now) || !a.ExpiresAt.After(a.IssuedAt) ||
 		a.ExpiresAt.After(m.ExpiresAt) || a.ExpiresAt.Sub(a.IssuedAt) > s.cfg.MaxDecisionTTL {
 		return zero, ErrDenied
@@ -885,6 +893,10 @@ func (p *Postgres) GetPolicy(ctx context.Context, tenant, version string) (Polic
 	}
 	record.Manifest.SchemaVersion, record.Manifest.TenantID, record.Manifest.PolicyVersion = PolicySchemaV1, tenant, version
 	record.Manifest.PolicyDocument = document
+	// The signable contract uses UTC. Drivers may decode timestamptz into the
+	// process timezone (or a configured scan location). Restore the canonical
+	// representation before re-verifying the original policy signature.
+	record.Manifest.NotBefore, record.Manifest.ExpiresAt = record.Manifest.NotBefore.UTC(), record.Manifest.ExpiresAt.UTC()
 	return record, nil
 }
 func (p *Postgres) PutDecision(ctx context.Context, d Decision) (Decision, error) {

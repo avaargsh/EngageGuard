@@ -69,6 +69,8 @@ func TestPermitRoleSeparationRejectsOperatorSchemaMismatch(t *testing.T) {
 		"GRANT SELECT ON " + decoy + ".guard_accepted_submission_snapshots TO " + issuer,
 		"GRANT SELECT ON " + decoy + ".guard_permits TO " + claimer,
 		"GRANT SELECT ON " + decoy + ".guard_permit_authority_evidence TO " + claimer,
+		"GRANT SELECT (tenant_id,permit_id,prior_state) ON " + decoy + ".guard_permit_revocations TO " + claimer,
+		"GRANT SELECT (tenant_id,operation_id,permit_id,attempt_id,action_hash) ON " + decoy + ".guard_operation_unknown_events TO " + claimer,
 		"GRANT UPDATE (state, claimed_at) ON " + decoy + ".guard_permits TO " + claimer,
 		"GRANT SELECT, INSERT ON " + decoy + ".guard_operation_intents TO " + claimer,
 		"GRANT SELECT, INSERT ON " + decoy + ".guard_execution_audit TO " + claimer,

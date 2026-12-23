@@ -35,6 +35,7 @@ import (
 type composedBoundFixture struct {
 	WriterDSN, ReaderDSN, Schema, WriterRole, ReaderRole string
 	ClientCA, ClientCert, ClientKey                      string
+	Metrics                                              *metricsPermitFixture `json:",omitempty"`
 }
 
 func readComposedBoundFixture(t *testing.T, path string) composedBoundFixture {
@@ -76,9 +77,13 @@ func openComposedBoundPool(t *testing.T, ctx context.Context, dsn, role, schema 
 // a deployment identity registry. External authority clients remain real.
 func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifier, principal Principal, submission action.ActionSubmission, phase, configPath string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
 	cfg := readComposedBoundFixture(t, configPath)
+	timeout := 45 * time.Second
+	if cfg.Metrics != nil {
+		timeout = 100 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	if cfg.WriterRole == cfg.ReaderRole || !strings.HasPrefix(cfg.WriterRole, "guard_bound_writer_") ||
 		!strings.HasPrefix(cfg.ReaderRole, "guard_bound_reader_") {
 		t.Fatal("independent dedicated writer and reader roles required")
@@ -303,6 +308,9 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 		request(badBody, "forged-plan-key", http.StatusForbidden)
 		verify(id)
 		qualifyOriginalIdentityReviewSource(t, ctx, source, resolver, clientCA, verifier, principal, submission, id, phase)
+		if cfg.Metrics != nil {
+			qualifySameRunMetricsPermit(t, ctx, cfg, source, resolver, verifier, principal, id)
+		}
 		file, err := os.OpenFile(receiptPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {
 			t.Fatal("cannot publish unique original operation receipt")

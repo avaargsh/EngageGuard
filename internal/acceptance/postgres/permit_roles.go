@@ -187,7 +187,10 @@ func VerifyPermitRoleSeparation(
 	}
 	// A Permit writer needs to SELECT the exact accepted source, but must
 	// never create or mutate that source. The claimer needs no source-table
-	// privileges at all. Deny indirect writes to migration, UNKNOWN and
+	// privileges. The v14 deferred revocation consistency trigger runs as
+	// the claimer and must read exactly three revocation selector columns.
+	// v15 similarly reads the five UNKNOWN selector columns.
+	// Deny indirect writes to migration, UNKNOWN and
 	// revocation journals as well as the original operation/outbox tables.
 	// Check both whole-table and column-level INSERT/UPDATE grants.
 	for _, role := range []string{issuerRole, claimerRole} {
@@ -202,10 +205,34 @@ func VerifyPermitRoleSeparation(
 		} {
 			sourceRead := role == issuerRole &&
 				(table == "guard_action_operations" || table == "guard_accepted_submission_snapshots")
+			if role == claimerRole && (table == "guard_permit_revocations" || table == "guard_operation_unknown_events") {
+				sourceRead = true
+			}
 			probes = append(probes, probe{role, table, "", "SELECT", sourceRead})
 			for _, privilege := range []string{"INSERT", "UPDATE", "DELETE", "TRUNCATE"} {
 				probes = append(probes, probe{role, table, "", privilege, false})
 			}
+		}
+	}
+	// Only the tenant/Permit/state selectors are read by the invoker-rights
+	// causal trigger. Require all three and deny access to evidence/reason,
+	// timestamps and the journal identity; a table-wide grant is rejected.
+	for _, column := range []string{"tenant_id", "permit_id", "prior_state", "revocation_id", "evidence_ref", "reason", "revoked_at"} {
+		needed := column == "tenant_id" || column == "permit_id" || column == "prior_state"
+		probes = append(probes, probe{claimerRole, "guard_permit_revocations", column, "SELECT", needed})
+	}
+	// The v15 invoker-rights causal trigger matches a DISPATCHING intent
+	// against the exact UNKNOWN event. Permit only the five key columns.
+	for _, column := range []string{"tenant_id", "operation_id", "permit_id", "attempt_id", "action_hash", "event_id", "reason", "recorded_at"} {
+		needed := column != "event_id" && column != "reason" && column != "recorded_at"
+		probes = append(probes, probe{claimerRole, "guard_operation_unknown_events", column, "SELECT", needed})
+	}
+	// No delegation of either projection.
+	for _, table := range []string{"guard_permit_revocations", "guard_operation_unknown_events"} {
+		var granted bool
+		err = conn.QueryRowContext(ctx, `SELECT pg_catalog.has_any_column_privilege($1::name,pg_catalog.to_regclass(pg_catalog.format('%I.%I',$2::text,$3::text)),'SELECT WITH GRANT OPTION')`, claimerRole, trustedSchema, table).Scan(&granted)
+		if err != nil || granted {
+			return unsafe("claimer can delegate causal journal read: "+table, err)
 		}
 	}
 	// The claimer can only append Intent/Audit and update exact Permit

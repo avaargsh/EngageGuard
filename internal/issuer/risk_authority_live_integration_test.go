@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -23,7 +22,9 @@ import (
 	"time"
 
 	"github.com/avaargsh/EngageGuard/internal/riskauthority"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // This test crosses the actual PostgreSQL Risk Authority store, its TLS 1.3
@@ -38,10 +39,16 @@ func TestPostgresRiskAuthorityMTLSReadAndRevoke(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	db, err := sql.Open("pgx", dsn)
+	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Force a non-UTC decode location regardless of host/CI timezone. A valid
+	// UTC-signed policy must survive database round-trip unchanged.
+	db := stdlib.OpenDB(*cfg, stdlib.OptionAfterConnect(func(_ context.Context, conn *pgx.Conn) error {
+		conn.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID, Codec: &pgtype.TimestamptzCodec{ScanLocation: time.FixedZone("fixture-offset", -6*60*60)}})
+		return nil
+	}))
 	db.SetMaxOpenConns(4)
 	schema := fmt.Sprintf("risk_mtls_%d", time.Now().UnixNano())
 	defer func() {
