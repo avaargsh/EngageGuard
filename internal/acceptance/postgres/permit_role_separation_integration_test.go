@@ -51,6 +51,8 @@ func TestPermitIssuerAndClaimerRoleSeparation(t *testing.T) {
 		"GRANT SELECT ON guard_accepted_submission_snapshots TO " + issuer,
 		"GRANT SELECT ON guard_permits TO " + claimer,
 		"GRANT SELECT ON guard_permit_authority_evidence TO " + claimer,
+		"GRANT SELECT (tenant_id,permit_id,prior_state) ON guard_permit_revocations TO " + claimer,
+		"GRANT SELECT (tenant_id,operation_id,permit_id,attempt_id,action_hash) ON guard_operation_unknown_events TO " + claimer,
 		"GRANT UPDATE (state, claimed_at) ON guard_permits TO " + claimer,
 		"GRANT SELECT, INSERT ON guard_operation_intents TO " + claimer,
 		"GRANT SELECT, INSERT ON guard_execution_audit TO " + claimer,
@@ -63,6 +65,49 @@ func TestPermitIssuerAndClaimerRoleSeparation(t *testing.T) {
 		t.Fatalf("correctly segregated roles failed admission: %v", err)
 	}
 
+	// The deferred v14 trigger reads revocation selectors under invoker
+	// rights at commit; missing one selector makes valid claims impossible.
+	for _, tc := range []struct{ grant, restore string }{
+		{"REVOKE SELECT (prior_state) ON guard_permit_revocations FROM " + claimer, "GRANT SELECT (prior_state) ON guard_permit_revocations TO " + claimer},
+		{"GRANT SELECT (reason) ON guard_permit_revocations TO " + claimer, "REVOKE SELECT (reason) ON guard_permit_revocations FROM " + claimer},
+		{"GRANT SELECT ON guard_permit_revocations TO " + claimer, "REVOKE SELECT ON guard_permit_revocations FROM " + claimer},
+	} {
+		if _, err := db.ExecContext(ctx, tc.grant); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyPermitRoleSeparation(ctx, db, schema, issuer, claimer); !errors.Is(err, ErrPermitRoleUnsafe) {
+			t.Fatalf("bad revocation projection accepted: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, tc.restore); err != nil {
+			t.Fatal(err)
+		}
+		// A table-level REVOKE may also remove explicit column grants.
+		if _, err := db.ExecContext(ctx, "GRANT SELECT (tenant_id,permit_id,prior_state) ON guard_permit_revocations TO "+claimer); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyPermitRoleSeparation(ctx, db, schema, issuer, claimer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// v15 also requires the exact five selectors from the UNKNOWN journal.
+	for _, tc := range []struct{ drift, restore string }{
+		{"REVOKE SELECT (action_hash) ON guard_operation_unknown_events FROM " + claimer, "GRANT SELECT (action_hash) ON guard_operation_unknown_events TO " + claimer},
+		{"GRANT SELECT (reason) ON guard_operation_unknown_events TO " + claimer, "REVOKE SELECT (reason) ON guard_operation_unknown_events FROM " + claimer},
+		{"GRANT SELECT (attempt_id) ON guard_operation_unknown_events TO " + claimer + " WITH GRANT OPTION", "REVOKE GRANT OPTION FOR SELECT (attempt_id) ON guard_operation_unknown_events FROM " + claimer},
+	} {
+		if _, err := db.ExecContext(ctx, tc.drift); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyPermitRoleSeparation(ctx, db, schema, issuer, claimer); !errors.Is(err, ErrPermitRoleUnsafe) {
+			t.Fatalf("unsafe UNKNOWN projection accepted: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, tc.restore); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyPermitRoleSeparation(ctx, db, schema, issuer, claimer); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Authority evidence is part of the issuer/claimer boundary. Missing a
 	// required read/write grant must fail closed before either worker starts.
 	if _, err := db.ExecContext(ctx, "REVOKE INSERT ON guard_permit_authority_evidence FROM "+issuer); err != nil {
@@ -213,6 +258,42 @@ func TestPermitIssuerAndClaimerRoleSeparation(t *testing.T) {
 			}
 		})
 	}
+	// Catalog attestation must predict a successful real COMMIT, not just
+	// pass privilege probes. Use the existing test authority only to create
+	// an isolated Permit, then claim under the actual restricted role.
+	t.Run("restricted_claim_commit", func(t *testing.T) {
+		bound, err := NewWithTrustedSchema(db, schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service, _, resolved := acceptedPermitIssuer(t, bound)
+		permit, err := service.Issue(ctx, resolved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		if _, err := db.ExecContext(ctx, "SET ROLE "+claimer); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := db.ExecContext(context.Background(), "RESET ROLE"); err != nil {
+				t.Error(err)
+			}
+		}()
+		var current string
+		if err := db.QueryRowContext(ctx, "SELECT current_user").Scan(&current); err != nil || current != claimer {
+			t.Fatal("claimer session lost")
+		}
+		intent, err := bound.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved)
+		if err != nil || intent.State != "DISPATCHING" {
+			t.Fatalf("restricted claimer could not commit v10/v12/v14/v15 causal journal: %v", err)
+		}
+		if _, err := bound.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved); !errors.Is(err, ErrPermitAlreadyClaimed) {
+			t.Fatalf("duplicate claim: %v", err)
+		}
+		t.Log("GUARD_RESTRICTED_CLAIM_COMMIT_PASS causal_triggers=enabled claim=once")
+	})
 	t.Run("original_identity_candidate_acl", func(t *testing.T) {
 		for _, stmt := range strings.Split(originalRuntimeIdentityCandidateDDL, "\n-- statement break\n") {
 			if strings.TrimSpace(stmt) != "" {
@@ -247,6 +328,7 @@ func TestPermitIssuerAndClaimerRoleSeparation(t *testing.T) {
 		}
 		t.Log("GUARD_ORIGINAL_IDENTITY_PERMIT_ACL_CANDIDATE_PASS issuer=denied claimer=denied restored=true production=false")
 	})
+
 }
 
 // TestPermitRoleSeparationDoesNotTrustTemporaryRelationShadow reproduces a

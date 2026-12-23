@@ -352,3 +352,35 @@ func TestHTTPHandlerRequiresVerifiedMTLSAndUsesSPIFFEIdentity(t *testing.T) {
 		t.Fatalf("plaintext HTTP accepted: %d", recorder.Code)
 	}
 }
+
+// Do not commit a signed representation that cannot be reconstructed from
+// timestamptz. The signer must supply canonical UTC microsecond instants.
+func TestSignedTimestampRequiresLosslessUTC(t *testing.T) {
+	service, _, root, evaluatorKey, policy := testService(t)
+	ctx := context.Background()
+	admin := WorkloadIdentity{SPIFFEID: testAdminSPIFFE, Role: RolePolicyAdmin}
+	evaluator := WorkloadIdentity{SPIFFEID: testEvaluatorSPIFFE, TenantID: testTenant, Role: RoleRiskEvaluator}
+	for _, tc := range []struct {
+		name   string
+		mutate func(time.Time) time.Time
+	}{
+		{"non-UTC", func(v time.Time) time.Time { return v.In(time.FixedZone("offset", -6*60*60)) }},
+		{"sub-microsecond", func(v time.Time) time.Time { return v.Add(time.Nanosecond) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := policy
+			bad.Manifest.PolicyVersion = "noncanonical-" + tc.name
+			bad.Manifest.NotBefore = tc.mutate(bad.Manifest.NotBefore)
+			bad.Signature = signJSON(t, root, bad.Manifest)
+			if err := service.RegisterPolicy(ctx, admin, bad); !errors.Is(err, ErrDenied) {
+				t.Fatalf("unreconstructable policy accepted: %v", err)
+			}
+			assertion := testAssertion(t, evaluatorKey, policy.Manifest, StatusAllow)
+			assertion.Assertion.IssuedAt = tc.mutate(assertion.Assertion.IssuedAt)
+			assertion.Signature = signJSON(t, evaluatorKey, assertion.Assertion)
+			if _, err := service.Evaluate(ctx, evaluator, assertion); !errors.Is(err, ErrDenied) {
+				t.Fatalf("unreconstructable assertion accepted: %v", err)
+			}
+		})
+	}
+}

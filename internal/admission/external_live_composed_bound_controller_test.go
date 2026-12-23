@@ -19,10 +19,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// This controller owns the disposable database lifecycle. Only the two
-// restricted DSNs and the stable Runtime test credential cross the
-// orchestration boundary. The authority subprocesses never receive the
-// Guard bootstrap admin DSN.
+// This controller owns the disposable database lifecycle. Restricted DSNs
+// and stable Runtime test credentials (and explicitly enabled metrics test
+// roles) cross the fixture boundary; the Guard bootstrap admin DSN never does.
+// All fixture processes are trusted local test code, not a production isolation boundary.
 func TestExternalLiveBoundAdmissionController(t *testing.T) {
 	if os.Getenv("GUARD_EXTERNAL_BOUND_CONTROLLER") != "1" {
 		t.Skip("source-pinned bound admission orchestration only")
@@ -61,6 +61,9 @@ func TestExternalLiveBoundAdmissionController(t *testing.T) {
 		if err := os.WriteFile(path, raw, 0600); err != nil {
 			t.Fatal("write private fixture failed")
 		}
+	}
+	if os.Getenv("GUARD_EXTERNAL_METRICS_EFFECT") == "1" {
+		config.Metrics = provisionMetricsPermitFixture(t, admin, writerConfig, asDSN)
 	}
 	write(config.ClientCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))
 	var chain []byte
@@ -119,8 +122,27 @@ func TestExternalLiveBoundAdmissionController(t *testing.T) {
 		(SELECT count(*) FROM guard_permits)`).Scan(&ops, &snapshots, &identities, &events, &permits); err != nil {
 		t.Fatal(err)
 	}
-	if ops != 1 || snapshots != 1 || identities != 1 || events != 1 || permits != 0 {
+	wantPermits := 0
+	if config.Metrics != nil {
+		wantPermits = 1
+		var approvals, risks, revokedRisks, claims, audits, unknowns, observations int
+		if err := admin.QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM guard_approval_events),
+			(SELECT count(*) FROM guard_metrics_risk.risk_decisions),
+			(SELECT count(*) FROM guard_metrics_risk.risk_revocations),
+			(SELECT count(*) FROM guard_operation_intents WHERE state='UNKNOWN'),
+			(SELECT count(*) FROM guard_execution_audit),
+			(SELECT count(*) FROM guard_operation_unknown_events WHERE reason='ACK_LOST'),
+			(SELECT count(*) FROM guard_provider_observations WHERE outcome='FOUND')`).Scan(&approvals, &risks, &revokedRisks, &claims, &audits, &unknowns, &observations); err != nil {
+			t.Fatal(err)
+		}
+		if approvals != 2 || risks != 1 || revokedRisks != 1 || claims != 1 || audits != 1 || unknowns != 1 || observations != 1 {
+			t.Fatalf("unexpected metrics journal totals %d/%d/%d/%d/%d/%d/%d", approvals, risks, revokedRisks, claims, audits, unknowns, observations)
+		}
+		t.Log("GUARD_METRICS_DURABLE_COUNTS_PASS approval_events=2 risk=1 risk_revocation=1 claim=1 audit=1 unknown=1 observed=1")
+	}
+	if ops != 1 || snapshots != 1 || identities != 1 || events != 1 || permits != wantPermits {
 		t.Fatalf("final durable ledger counts: %d %d %d %d %d", ops, snapshots, identities, events, permits)
 	}
-	t.Logf("GUARD_LIVE_BOUND_AUTHORITY_CONTROLLER_PASS operation=%s operations=1 snapshots=1 identities=1 outbox=1 permits=0 production=false", id)
+	t.Logf("GUARD_LIVE_BOUND_AUTHORITY_CONTROLLER_PASS operation=%s operations=1 snapshots=1 identities=1 outbox=1 permits=%d production=false", id, permits)
 }
