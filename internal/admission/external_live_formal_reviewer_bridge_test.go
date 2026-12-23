@@ -51,64 +51,72 @@ func waitFormalReviewerMarker(t *testing.T, ctx context.Context, path string) []
 // client CA. The signed key of that client never leaves the ACP controller.
 // The offer is only an untrusted selector; the real CLI must resolve it
 // again through this handler and use its own OAuth and catalog authority.
-func actualFormalReviewerAccess(t *testing.T, ctx context.Context, source *originalIdentityReviewActionSource, resolved action.ActionRequest, hash string) (ReviewerPermissionSource, func()) {
+func actualFormalReviewerAccess(t *testing.T, ctx context.Context, source *originalIdentityReviewActionSource, resolved action.ActionRequest, hash string, literal *literalGuardFront) (ReviewerPermissionSource, func()) {
 	t.Helper()
 	dir := os.Getenv("GUARD_COMPOSED_SYNC_DIR")
 	if !filepath.IsAbs(dir) {
 		t.Fatal("formal reviewer sync scope absent")
 	}
-	clientCA := waitFormalReviewerMarker(t, ctx, filepath.Join(dir, "formal-review-client-ca.pem"))
-	clientRoots := x509.NewCertPool()
-	if !clientRoots.AppendCertsFromPEM(clientCA) {
-		t.Fatal("formal reviewer client root absent")
-	}
-	ca, signer, _ := newTestTransportCA(t)
-	now := time.Now()
-	uri, _ := url.Parse(formalEvidencePeer)
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(920), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, URIs: []*url.URL{uri}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
-	raw, err := x509.CreateCertificate(rand.Reader, template, ca, pub, signer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	identity := tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: key}
-	evidence, err := NewReviewerActionEvidenceResolver(source, source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler, err := NewReviewerActionEvidenceHandler(evidence, formalIssuerPeer, resolved.TenantID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server, err := NewReviewerActionEvidenceMTLSServer("127.0.0.1:0", handler, identity, clientRoots)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
-		original := server.Handler
-		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			start := time.Now()
-			record := httptest.NewRecorder()
-			original.ServeHTTP(record, r)
-			t.Logf("formal reviewer evidence response status=%d elapsed=%s", record.Code, time.Since(start))
-			for key, values := range record.Header() {
-				for _, v := range values {
-					w.Header().Add(key, v)
+	evidenceOrigin, evidenceServerCA := "", ""
+	if literal == nil {
+		clientCA := waitFormalReviewerMarker(t, ctx, filepath.Join(dir, "formal-review-client-ca.pem"))
+		clientRoots := x509.NewCertPool()
+		if !clientRoots.AppendCertsFromPEM(clientCA) {
+			t.Fatal("formal reviewer client root absent")
+		}
+		ca, signer, _ := newTestTransportCA(t)
+		now := time.Now()
+		uri, _ := url.Parse(formalEvidencePeer)
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		template := &x509.Certificate{SerialNumber: big.NewInt(920), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, URIs: []*url.URL{uri}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+		raw, err := x509.CreateCertificate(rand.Reader, template, ca, pub, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity := tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: key}
+		evidence, err := NewReviewerActionEvidenceResolver(source, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler, err := NewReviewerActionEvidenceHandler(evidence, formalIssuerPeer, resolved.TenantID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server, err := NewReviewerActionEvidenceMTLSServer("127.0.0.1:0", handler, identity, clientRoots)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") == "1" {
+			original := server.Handler
+			server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				start := time.Now()
+				record := httptest.NewRecorder()
+				original.ServeHTTP(record, r)
+				t.Logf("formal reviewer evidence response status=%d elapsed=%s", record.Code, time.Since(start))
+				for key, values := range record.Header() {
+					for _, v := range values {
+						w.Header().Add(key, v)
+					}
 				}
-			}
-			w.WriteHeader(record.Code)
-			_, _ = w.Write(record.Body.Bytes())
-		})
+				w.WriteHeader(record.Code)
+				_, _ = w.Write(record.Body.Bytes())
+			})
+		}
+		listener, err := net.Listen("tcp", server.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = server.ServeTLS(listener, "", "") }()
+		t.Cleanup(func() { _ = server.Close() })
+
+		evidenceOrigin = "https://" + listener.Addr().String()
+		evidenceServerCA = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))
+	} else {
+		evidenceOrigin, evidenceServerCA = literal.evidenceOrigin, literal.evidenceCA
 	}
-	listener, err := net.Listen("tcp", server.Addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = server.ServeTLS(listener, "", "") }()
-	t.Cleanup(func() { _ = server.Close() })
 	offer := struct {
 		RunID       string `json:"run_id"`
 		OperationID string `json:"operation_id"`
@@ -116,7 +124,7 @@ func actualFormalReviewerAccess(t *testing.T, ctx context.Context, source *origi
 		Policy      string `json:"policy_revision"`
 		Origin      string `json:"origin"`
 		ServerCA    string `json:"server_ca"`
-	}{resolved.RunID, resolved.OperationID, hash, resolved.PolicyVersion, "https://" + listener.Addr().String(), string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))}
+	}{resolved.RunID, resolved.OperationID, hash, resolved.PolicyVersion, evidenceOrigin, evidenceServerCA}
 	body, err := json.Marshal(offer)
 	if err != nil {
 		t.Fatal(err)

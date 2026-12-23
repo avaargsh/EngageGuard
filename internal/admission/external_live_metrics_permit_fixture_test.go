@@ -200,7 +200,7 @@ func (r *fixtureMetricsCredentialRegistry) ReadCurrentCredential(ctx context.Con
 	return executorpep.CredentialObservation{Scope: r.scope, Revision: r.revision, ValidUntil: time.Now().Add(10 * time.Second)}, nil
 }
 
-func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composedBoundFixture, reader *postgres.OriginalIdentityCandidateReader, resolver *SPIFFEMTLSResolver, verifier *ComposedRunVerifier, principal Principal, operation string, runtimeCA *x509.Certificate, publish func(http.Handler)) {
+func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composedBoundFixture, reader *postgres.OriginalIdentityCandidateReader, resolver *SPIFFEMTLSResolver, verifier *ComposedRunVerifier, principal Principal, operation string, runtimeCA *x509.Certificate, publish func(http.Handler), literal *literalGuardTakeover) {
 	t.Helper()
 	if cfg.Metrics == nil {
 		t.Fatal("explicit isolated metrics roles required")
@@ -327,8 +327,12 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	reviewer := approval.Principal{TenantID: principal.TenantID, ActorID: "isolated-metrics-reviewer"}
 	var reviewAccess ReviewerPermissionSource = fixtureMetricsReviewer{reviewer, operation, hash}
 	var afterApproval func()
+	var front *literalGuardFront
+	if literal != nil {
+		front = literal.front
+	}
 	if os.Getenv("GUARD_COMPOSED_FORMAL_REVIEWER") == "1" {
-		reviewAccess, afterApproval = actualFormalReviewerAccess(t, ctx, source, resolved, hash)
+		reviewAccess, afterApproval = actualFormalReviewerAccess(t, ctx, source, resolved, hash, front)
 	}
 	reviewAuth, err := NewComposedReviewAuthority(source, source, reviewAccess)
 	if err != nil {
@@ -349,9 +353,13 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	until := now.Add(3 * time.Minute)
 	binding := approval.Binding{TenantID: principal.TenantID, OperationID: operation, ActionHash: hash, PolicyVersion: resolved.PolicyVersion}
-	record, err := approvalWriter.Create(ctx, binding, approvalID, resolved.SubjectID, until)
-	if err != nil || record.Status != approval.Pending {
-		t.Fatalf("pending approval: %v", err)
+	if front != nil {
+		front.prepare(resolved, hash, approvalID, until)
+	} else {
+		record, err := approvalWriter.Create(ctx, binding, approvalID, resolved.SubjectID, until)
+		if err != nil || record.Status != approval.Pending {
+			t.Fatalf("pending approval: %v", err)
+		}
 	}
 
 	rootPublic, rootKey, err := ed25519.GenerateKey(rand.Reader)
@@ -420,7 +428,8 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 		ActionHash: hash, PolicyVersion: resolved.PolicyVersion, PolicyDigest: manifest.PolicyDigest, EvidenceDigest: hex.EncodeToString(evidenceDigest[:]), Status: riskauthority.StatusAllow, IssuedAt: now, ExpiresAt: until}
 	post(clientFor(evaluatorID), riskOrigin, riskauthority.EvaluatePath, riskauthority.SignedEvaluation{Assertion: assertion, Signature: sign(assertion, evalKey)}, http.StatusCreated)
 	readerID := tenantPrefix + riskauthority.RoleRiskReader
-	riskReader, err := issuer.NewMTLSCurrentRiskReader(issuer.RiskReaderConfig{Origin: riskOrigin, ExpectedServerSPIFFE: riskSPIFFE, ExpectedClientSPIFFE: readerID, TenantID: principal.TenantID, Roots: roots, Credential: newTestTLSLeaf(t, ca, caSigner, true, readerID)})
+	riskReaderCert := newTestTLSLeaf(t, ca, caSigner, true, readerID)
+	riskReader, err := issuer.NewMTLSCurrentRiskReader(issuer.RiskReaderConfig{Origin: riskOrigin, ExpectedServerSPIFFE: riskSPIFFE, ExpectedClientSPIFFE: readerID, TenantID: principal.TenantID, Roots: roots, Credential: riskReaderCert})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,8 +457,14 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 		Outcome          approval.Status `json:"outcome"`
 		ExpectedRevision uint64          `json:"expected_revision"`
 	}{operation, approvalID, "isolated-metrics-approve", approval.Approved, 1}
-	post(clientFor(unauthorizedSPIFFE), reviewServer.URL, "/internal/v1/approvals:decide", decision, http.StatusForbidden)
-	post(clientFor(reviewerSPIFFE), reviewServer.URL, "/internal/v1/approvals:decide", decision, http.StatusOK)
+	if front != nil {
+		post(front.reviewClient(true), front.reviewOrigin, "/internal/v1/approvals:decide", decision, http.StatusUnauthorized)
+		post(front.reviewClient(false), front.reviewOrigin, "/internal/v1/approvals:decide", decision, http.StatusOK)
+		t.Logf("GUARD_LITERAL_REVIEWER_APPROVAL_PASS operation=%s wrong_actor=denied", operation)
+	} else {
+		post(clientFor(unauthorizedSPIFFE), reviewServer.URL, "/internal/v1/approvals:decide", decision, http.StatusForbidden)
+		post(clientFor(reviewerSPIFFE), reviewServer.URL, "/internal/v1/approvals:decide", decision, http.StatusOK)
+	}
 	approved, err := approvalReader.GetEffectiveApproved(ctx, binding, approvalID)
 	if err != nil || approved.Reviewer != reviewer.ActorID || approved.Revision != 2 {
 		t.Fatalf("approval read-back: %v", err)
@@ -457,28 +472,39 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	if afterApproval != nil {
 		afterApproval()
 	}
-	permit, err := service.Issue(ctx, resolved)
-	if err != nil {
-		t.Fatalf("exact same-Run Permit issue: %v", err)
-	}
-	if permit.Draft.Values().RunID != resolved.RunID || permit.Draft.Values().ActionHash != hash {
-		t.Fatal("wrong issuance binding")
-	}
-	replay, err := service.Issue(ctx, resolved)
-	if err != nil || replay.PermitID != permit.PermitID {
-		t.Fatalf("issuer replay: %v", err)
-	}
-	bad := resolved
-	bad.ResourceRef = "service:other"
-	if _, err = claimStore.ClaimResolvedActionIntent(ctx, permit.PermitID, bad); !errors.Is(err, postgres.ErrPermitMismatch) {
-		t.Fatalf("wrong target claim: %v", err)
-	}
-	intent, err := claimStore.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = claimStore.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved); !errors.Is(err, postgres.ErrPermitAlreadyClaimed) {
-		t.Fatalf("duplicate claim: %v", err)
+	var permitID, attemptID string
+	if front != nil {
+		permitID, attemptID = front.claim(LocalMetricsPin{Tenant: principal.TenantID, Operation: operation, ActionHash: hash, ApprovalRef: approvalID, RiskRevision: revision, ValidUntil: until}, riskOrigin, riskReaderCert, ca)
+		dispatch, e := preflightStore.GetResolvedDispatchStateByPermit(ctx, permitID, resolved)
+		if e != nil || dispatch.AttemptID != attemptID || dispatch.OperationID != operation || dispatch.ActionHash != hash || dispatch.State != "DISPATCHING" {
+			t.Fatalf("literal claim independent read state=%s exact_ids=%t error=%v", dispatch.State, dispatch.AttemptID == attemptID && dispatch.OperationID == operation && dispatch.ActionHash == hash, e)
+		}
+	} else {
+		permit, err := service.Issue(ctx, resolved)
+		if err != nil {
+			t.Fatalf("exact same-Run Permit issue: %v", err)
+		}
+		if permit.Draft.Values().RunID != resolved.RunID || permit.Draft.Values().ActionHash != hash {
+			t.Fatal("wrong issuance binding")
+		}
+		replay, err := service.Issue(ctx, resolved)
+		if err != nil || replay.PermitID != permit.PermitID {
+			t.Fatalf("issuer replay: %v", err)
+		}
+		bad := resolved
+		bad.ResourceRef = "service:other"
+		if _, err = claimStore.ClaimResolvedActionIntent(ctx, permit.PermitID, bad); !errors.Is(err, postgres.ErrPermitMismatch) {
+			t.Fatalf("wrong target claim: %v", err)
+		}
+		intent, err := claimStore.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = claimStore.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved); !errors.Is(err, postgres.ErrPermitAlreadyClaimed) {
+			t.Fatalf("duplicate claim: %v", err)
+		}
+
+		permitID, attemptID = permit.PermitID, intent.AttemptID
 	}
 
 	const executorID = "spiffe://platform.example/ns/engageguard/sa/metrics-executor"
@@ -557,7 +583,7 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempt := provider.Attempt{ProviderID: "isolated-prometheus-read", TenantID: principal.TenantID, OperationID: operation, PermitID: permit.PermitID, AttemptID: intent.AttemptID, ActionHash: hash}
+	attempt := provider.Attempt{ProviderID: "isolated-prometheus-read", TenantID: principal.TenantID, OperationID: operation, PermitID: permitID, AttemptID: attemptID, ActionHash: hash}
 	attempt.IdempotencyKey = provider.ExpectedIdempotencyKey(attempt)
 	knownMode := f.Result.Role != ""
 	metricsScope := provider.LocalMetricsScope{Attempt: attempt, Origin: promOrigin}
@@ -582,7 +608,7 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if err := gate.Check(r.Context(), r.TLS, permit.PermitID, intent.AttemptID, resolved); err != nil {
+		if err := gate.Check(r.Context(), r.TLS, permitID, attemptID, resolved); err != nil {
 			t.Logf("pre-effect gate denied: %v", err)
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -665,8 +691,17 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	var knownStore *postgres.KnownReadResultStore
 	var knownFact postgres.KnownReadResult
 	if knownMode {
-		post(executorClient, gateServer.URL, "/execute", struct{}{}, http.StatusNoContent)
-		post(executorClient, gateServer.URL, "/execute", struct{}{}, http.StatusConflict)
+		if literal != nil {
+			literal.execute(t, ctx, literalGuardExecutionSpec{
+				pin:        LocalMetricsPin{Tenant: principal.TenantID, Operation: operation, ActionHash: hash, ApprovalRef: approvalID, RiskRevision: revision, ValidUntil: until},
+				riskOrigin: riskOrigin, riskCert: riskReaderCert, riskRoot: ca, executorRoot: executorRoot, executorSPIFFE: executorID,
+				executorCert: executorCert, wrongCert: wrongCert, providerPublic: providerPublic, providerKey: providerKey, promOrigin: promOrigin,
+				receiptPath: receiptPath, permitID: permitID, attemptID: attemptID,
+			})
+		} else {
+			post(executorClient, gateServer.URL, "/execute", struct{}{}, http.StatusNoContent)
+			post(executorClient, gateServer.URL, "/execute", struct{}{}, http.StatusConflict)
+		}
 		verified, err := provider.NewLocalMetricsReceiptVerifier(metricsScope, providerPublic)
 		if err != nil {
 			t.Fatal(err)
@@ -784,17 +819,17 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 		if err != nil || got.EvidenceDigest != knownFact.EvidenceDigest {
 			t.Fatalf("revocation erased actual historical read: %v", err)
 		}
-		if _, err = claimStore.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved); !errors.Is(err, postgres.ErrPermitAlreadyClaimed) {
+		if _, err = claimStore.ClaimResolvedActionIntent(ctx, permitID, resolved); !errors.Is(err, postgres.ErrPermitAlreadyClaimed) {
 			t.Fatalf("terminal allowed redispatch: %v", err)
 		}
-		t.Logf("GUARD_SAME_RUN_METRICS_PERMIT_PASS run=%s operation=%s permit=%s attempt=%s approval=postgres_mtls risk=signed_postgres_mtls claim=once gate=mtls revoked=denied actual_local_registry=%t read_only=true production=false", resolved.RunID, operation, permit.PermitID, intent.AttemptID, formalRegistry)
+		t.Logf("GUARD_SAME_RUN_METRICS_PERMIT_PASS run=%s operation=%s permit=%s attempt=%s approval=postgres_mtls risk=signed_postgres_mtls claim=once gate=mtls revoked=denied actual_local_registry=%t read_only=true production=false", resolved.RunID, operation, permitID, attemptID, formalRegistry)
 		return
 	}
 	reconcileStore, err := postgres.NewWithTrustedSchema(pool(f.Reconcile), cfg.Schema)
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := reconcileStore.MarkDispatchUnknown(ctx, principal.TenantID, operation, intent.AttemptID, "ACK_LOST")
+	state, err := reconcileStore.MarkDispatchUnknown(ctx, principal.TenantID, operation, attemptID, "ACK_LOST")
 	if err != nil || state.State != "UNKNOWN" {
 		t.Fatalf("mark true ACK loss: %v", err)
 	}
@@ -809,7 +844,7 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 		t.Fatalf("reconciliation replay: %v", err)
 	}
 	// Verify read-back does not depend on the provider responder's memory.
-	stored, err := reconcileStore.ListProviderObservations(ctx, principal.TenantID, operation, intent.AttemptID)
+	stored, err := reconcileStore.ListProviderObservations(ctx, principal.TenantID, operation, attemptID)
 	if err != nil || len(stored) != 1 || stored[0].ObservationID != observation.ObservationID {
 		t.Fatalf("durable observation read-back: %v", err)
 	}
@@ -828,15 +863,15 @@ func qualifySameRunMetricsPermit(t *testing.T, ctx context.Context, cfg composed
 	if evidenceVerifier.Verify(ctx, attempt, tampered) == nil {
 		t.Fatal("tampered provider evidence accepted")
 	}
-	state, err = reconcileStore.GetDispatchState(ctx, principal.TenantID, operation, intent.AttemptID)
+	state, err = reconcileStore.GetDispatchState(ctx, principal.TenantID, operation, attemptID)
 	if err != nil || state.State != "UNKNOWN" || state.Reason != "ACK_LOST" {
 		t.Fatal("historical observation incorrectly became terminal authorization")
 	}
-	if _, err = claimStore.ClaimResolvedActionIntent(ctx, permit.PermitID, resolved); !errors.Is(err, postgres.ErrPermitAlreadyClaimed) {
+	if _, err = claimStore.ClaimResolvedActionIntent(ctx, permitID, resolved); !errors.Is(err, postgres.ErrPermitAlreadyClaimed) {
 		t.Fatalf("reconcile allowed redispatch: %v", err)
 	}
-	t.Logf("GUARD_SAME_RUN_METRICS_READ_RECONCILED run=%s operation=%s attempt=%s observation=%s result=EFFECT_OBSERVED ledger=UNKNOWN ack_lost=true provider_reads=1 result_published=false", resolved.RunID, operation, intent.AttemptID, observation.ObservationID)
-	t.Logf("GUARD_SAME_RUN_METRICS_PERMIT_PASS run=%s operation=%s permit=%s attempt=%s approval=postgres_mtls risk=signed_postgres_mtls claim=once gate=mtls revoked=denied actual_local_registry=%t read_only=true production=false", resolved.RunID, operation, permit.PermitID, intent.AttemptID, formalRegistry)
+	t.Logf("GUARD_SAME_RUN_METRICS_READ_RECONCILED run=%s operation=%s attempt=%s observation=%s result=EFFECT_OBSERVED ledger=UNKNOWN ack_lost=true provider_reads=1 result_published=false", resolved.RunID, operation, attemptID, observation.ObservationID)
+	t.Logf("GUARD_SAME_RUN_METRICS_PERMIT_PASS run=%s operation=%s permit=%s attempt=%s approval=postgres_mtls risk=signed_postgres_mtls claim=once gate=mtls revoked=denied actual_local_registry=%t read_only=true production=false", resolved.RunID, operation, permitID, attemptID, formalRegistry)
 }
 
 // Go's nested testing.TempDir is created with mode 0777 before umask.

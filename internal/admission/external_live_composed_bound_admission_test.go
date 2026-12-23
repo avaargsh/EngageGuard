@@ -36,6 +36,8 @@ type composedBoundFixture struct {
 	WriterDSN, ReaderDSN, Schema, WriterRole, ReaderRole string
 	ClientCA, ClientCert, ClientKey                      string
 	Metrics                                              *metricsPermitFixture `json:",omitempty"`
+	LiteralGuardBin                                      string                `json:",omitempty"`
+	LiteralGuardFull                                     bool                  `json:",omitempty"`
 }
 
 func readComposedBoundFixture(t *testing.T, path string) composedBoundFixture {
@@ -206,6 +208,23 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 		RootCAs: roots, Certificates: []tls.Certificate{clientCert}, MinVersion: tls.VersionTLS13,
 	}}
 	defer transport.CloseIdleConnections()
+	var literal *literalGuardTakeover
+	if cfg.LiteralGuardBin != "" && phase == "verified" {
+		if os.Getenv("GUARD_EXTERNAL_KNOWN_READ") != "1" {
+			t.Fatal("literal Guard requires known read")
+		}
+		literal = &literalGuardTakeover{cfg: cfg, principal: principal, address: listener.Addr().String(), admissionCert: serverCert, runtimeCA: clientCA,
+			stopOriginal: func() {
+				if e := server.Close(); e != nil {
+					t.Fatal(e)
+				}
+				transport.CloseIdleConnections()
+			}}
+		if cfg.LiteralGuardFull {
+			literal.front = newLiteralGuardFront(t, ctx, literal)
+			literal.stopOriginal = literal.front.stop
+		}
+	}
 	client := &http.Client{Transport: transport, Timeout: 15 * time.Second}
 	body, err := json.Marshal(submission)
 	if err != nil {
@@ -285,10 +304,11 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 			// Runtime keeps its own database handle and Decision credential.
 			// The independently read Guard ledger, not this marker, is proof.
 			offer := struct {
-				Origin     string
-				CA         string
-				Submission json.RawMessage
-			}{"https://" + listener.Addr().String(), string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverCA.Raw})), body}
+				Origin       string
+				CA           string
+				Submission   json.RawMessage
+				LiteralFront bool
+			}{"https://" + listener.Addr().String(), string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverCA.Raw})), body, cfg.LiteralGuardFull}
 			encoded, err := json.Marshal(offer)
 			if err != nil {
 				t.Fatal(err)
@@ -312,10 +332,10 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 				}
 				time.Sleep(50 * time.Millisecond)
 			}
-			if !acceptedOperationID(id) || !dropped.Load() {
-				t.Fatal("Runtime did not recover actual committed Guard ACK loss")
+			if !acceptedOperationID(id) || (!cfg.LiteralGuardFull && !dropped.Load()) {
+				t.Fatal("Runtime did not recover actual committed Guard acceptance")
 			}
-			t.Logf("GUARD_RUNTIME_SUBMISSION_LINK_PASS run=%s operation=%s exact_key=%s real_ack_loss=true", submission.RunID, id, key)
+			t.Logf("GUARD_RUNTIME_SUBMISSION_LINK_PASS run=%s operation=%s exact_key=%s real_ack_loss=%t literal_front=%t", submission.RunID, id, key, dropped.Load(), cfg.LiteralGuardFull)
 		} else {
 			id = request(body, key, http.StatusCreated)
 		}
@@ -335,7 +355,7 @@ func qualifyLiveComposedBoundAdmission(t *testing.T, verifier *ComposedRunVerifi
 		verify(id)
 		qualifyOriginalIdentityReviewSource(t, ctx, source, resolver, clientCA, verifier, principal, submission, id, phase)
 		if cfg.Metrics != nil {
-			qualifySameRunMetricsPermit(t, ctx, cfg, source, resolver, verifier, principal, id, clientCA, func(h http.Handler) { resultSlot.Store(&localResultHandler{h}) })
+			qualifySameRunMetricsPermit(t, ctx, cfg, source, resolver, verifier, principal, id, clientCA, func(h http.Handler) { resultSlot.Store(&localResultHandler{h}) }, literal)
 		}
 		file, err := os.OpenFile(receiptPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {
