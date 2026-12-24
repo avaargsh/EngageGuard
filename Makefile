@@ -27,7 +27,7 @@ help:
 	@echo "  vet        go vet ./..."
 	@echo "  test       go test ./..."
 	@echo "             PostgreSQL tests skip unless GUARD_PG_DSN is set."
-	@echo "  build      go build ./...  (library only; there is no cmd/ program)"
+	@echo "  build      go build ./...  (compile-check packages and commands; no installed executables)"
 	@echo "  clean      go clean ./..."
 
 check-go:

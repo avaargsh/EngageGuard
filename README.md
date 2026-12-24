@@ -2,9 +2,23 @@
 
 Go-based Action Authorization and Trusted Execution Guard for Agent systems.
 
+EngageGuard 是 ACP 的底层操作授权、安全治理与证据组件，不单独建设管理控制台。
+
+## Try EngageGuard through ACP / 一句话体验
+
+EngageGuard is the authorization component, not a second control panel.
+For the integrated local development experience, follow the
+[ACP native application install guide](https://github.com/avaargsh/agent-control-panel/blob/a73c7047b58de2b865c3455b3d9633bc7be7016d/deploy/dev/EXECUTION-INSTALL.md).
+Use the trusted fixed ACP preview, verify the version and diagnostics, and
+keep default dispatch and protected effects disabled. The separate
+[Guard local reference guide](docs/local-reference-install.md) describes the
+explicitly provisioned, isolated, single synthetic read path; it is not a
+production deployment or universal Permit service.
+
 ## Quickstart (local development)
 
-This Quickstart only builds and tests the library and does not enable any protected execution.
+This Quickstart compiles and tests the packages and commands. It does not
+start an authority, issue a Permit or enable protected execution.
 
 Prerequisites:
 
@@ -15,6 +29,7 @@ Prerequisites:
 ```bash
 git clone https://github.com/avaargsh/EngageGuard.git
 cd EngageGuard
+make fmt-check
 make test
 make vet
 make build
@@ -22,7 +37,26 @@ make build
 
 `make` with no target prints `help`. `make fmt-check` runs `gofmt -l .` and exits non-zero when that list is non-empty. It does not rewrite files. The Go sources in this repository are already gofmt-clean, so a fresh checkout prints `gofmt -l: no unformatted Go files` and exits 0. `make clean` runs `go clean ./...`.
 
-What to expect: there is no `cmd/` program. `make build` compiles the library packages and produces no runnable binary. Without `GUARD_PG_DSN`, PostgreSQL tests under `internal/acceptance/postgres` skip with `GUARD_PG_DSN required for real PostgreSQL integration`, and `TestHTTPAdmissionUsesPostgresOperationReplayAndConflict` skips with `GUARD_PG_DSN required for real HTTP admission integration`. `TestLiveRuntimeRunSafetyAuthority` skips with `pinned Runtime service integration only` unless `GUARD_LIVE_RUNTIME_SAFETY=1`. `TestExternalLiveDecisionPlanClient` skips with `source-pinned same-Run cross-service CI only` unless `GUARD_EXTERNAL_LIVE_PLAN=1`. Tests in `internal/action`, the remaining `internal/admission` packages, and `internal/executorpep` run with no database.
+What to expect: `make build` runs `go build ./...` as a compile check; it
+does not install or leave a runnable binary. The checkout does contain two
+commands: `cmd/local-reference` and `cmd/risk-authority`. To build their
+executables without starting any service (Linux, trusted clean source):
+
+```bash
+out="$(mktemp -d)"
+GOTOOLCHAIN=local go build -o "$out/local-reference" ./cmd/local-reference
+GOTOOLCHAIN=local go build -o "$out/risk-authority" ./cmd/risk-authority
+```
+
+Both refuse missing arguments with usage and nonzero exit status. The
+local-reference command needs a separately provisioned isolated PostgreSQL
+database, private config and independent live authorities; risk-authority
+needs its own database/schema, policy root and mTLS. Do not run initialization
+or serve against existing or production state. Use the linked local-reference
+guide for operator provisioning; there is no default authority or automatic
+dispatch.
+
+Without `GUARD_PG_DSN`, PostgreSQL tests under `internal/acceptance/postgres` skip with `GUARD_PG_DSN required for real PostgreSQL integration`, and `TestHTTPAdmissionUsesPostgresOperationReplayAndConflict` skips with `GUARD_PG_DSN required for real HTTP admission integration`. `TestLiveRuntimeRunSafetyAuthority` skips with `pinned Runtime service integration only` unless `GUARD_LIVE_RUNTIME_SAFETY=1`. `TestExternalLiveDecisionPlanClient` skips with `source-pinned same-Run cross-service CI only` unless `GUARD_EXTERNAL_LIVE_PLAN=1`. Tests in `internal/action`, the remaining `internal/admission` packages, and `internal/executorpep` run with no database.
 
 ## Product boundary
 
@@ -36,7 +70,7 @@ EngageGuard owns canonical action resolution, authorization decisions, risk eval
 - Internal resolved `ActionRequest` is canonicalized with RFC 8785 JCS and hashed using `engageguard/action-hash/v1\0`. Approval and Permit bind this digest.
 - A separately deployed Trusted Executor must validate a one-time Permit and durable intent before any protected side effect.
 
-## Implemented primitives in this PR stack
+## Implemented primitives
 
 - Caller-only ActionSubmission schema and strict parser.
 - Stable Idempotency-Key syntax validation and exact-byte SubmissionDigest.
@@ -81,7 +115,11 @@ It performs zero protected actions.
 
 ## Still required before protected execution
 
-The HTTP Admission, PostgreSQL acceptance, migration, SPIFFE identity, Permit-claim and ledger-integrity work is being developed as a stacked Draft PR series. These slices are not a production authorization path by themselves. The following remain release gates:
+The development reference includes HTTP admission, PostgreSQL acceptance,
+SPIFFE identity, Permit/approval ledger and read-only execution components.
+Their local acceptance does not establish production authorization or a
+general protected execution service. Historical Draft PRs are not the current
+main baseline. The following remain production release gates:
 
 - Consumer ratification and shared generic Go/Python/TypeScript ActionHash fixtures.
 - Production mTLS listener, certificate rotation/revocation, and live authoritative Run/Attempt/Decision/ACP/Policy/Approval/Risk adapters.
