@@ -1,6 +1,6 @@
 # Using the implemented primitives
 
-These examples run the exported functions in `internal/action`. There is no `cmd/` program. The packages are internal, so the way to execute them is `go test` from this module.
+These examples run the exported functions in `internal/action` through `go test` from this module. The repository also includes the separate `cmd/local-reference` and `cmd/risk-authority` programs. See the [local reference installation guide](local-reference-install.md) for their explicitly provisioned development workflow. These examples do not start either program or grant execution authority.
 
 `go test` runs each example in the package directory and compares its stdout with the `// Output:` block. A mismatch fails the test. When the lines match, the verbose log shows `PASS` and does not echo the stdout. The stdout below is the text that run accepted.
 
