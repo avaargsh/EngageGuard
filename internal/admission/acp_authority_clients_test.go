@@ -138,6 +138,7 @@ func TestACPCapabilityClientBindsFreshReadOnlySourceAndRejectsEscalation(t *test
 	var status atomic.Int32
 	status.Store(http.StatusOK)
 	var calls atomic.Int32
+	var excessiveHeaders atomic.Bool
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.Method != http.MethodPost || r.URL.Path != testACPPath ||
@@ -160,6 +161,9 @@ func TestACPCapabilityClientBindsFreshReadOnlySourceAndRejectsEscalation(t *test
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		if excessiveHeaders.Load() {
+			w.Header().Set("X-Untrusted-Excessive-Metadata", strings.Repeat("X", 16*1024))
+		}
 		w.WriteHeader(int(status.Load()))
 		_, _ = w.Write([]byte(wire.Load().(string)))
 	}))
@@ -182,6 +186,19 @@ func TestACPCapabilityClientBindsFreshReadOnlySourceAndRejectsEscalation(t *test
 	observation, err := client.observeCapabilityAccess(context.Background(), principal, run, submission)
 	if err != nil || observation.ContractSHA256 != receipt.ContractSHA256 || observation.PolicyRevision != receipt.PolicyRevision {
 		t.Fatalf("validated ACP observation not preserved: %+v %v", observation, err)
+	}
+
+	t.Run("oversized authenticated response headers", func(t *testing.T) {
+		before := calls.Load()
+		excessiveHeaders.Store(true)
+		defer excessiveHeaders.Store(false)
+		got, err := client.observeCapabilityAccess(context.Background(), principal, run, submission)
+		if !errors.Is(err, ErrAuthorityUnavailable) || got != (acpCapabilityObservation{}) || calls.Load() != before+1 {
+			t.Fatalf("oversized ACP capability metadata produced evidence: %+v %v calls=%d", got, err, calls.Load()-before)
+		}
+	})
+	if got, err := client.observeCapabilityAccess(context.Background(), principal, run, submission); err != nil || got != observation {
+		t.Fatalf("fresh ACP receipt did not recover after header rejection: %+v %v", got, err)
 	}
 	initialCalls := calls.Load()
 
@@ -285,6 +302,7 @@ func TestACPProtectedWorkspaceClientBindsExactResolvedActionAndNeverIssuesPermit
 	var status atomic.Int32
 	status.Store(http.StatusOK)
 	var calls atomic.Int32
+	var excessiveHeaders atomic.Bool
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.Method != http.MethodPost || r.URL.Path != testACPProtectedPath ||
@@ -308,6 +326,9 @@ func TestACPProtectedWorkspaceClientBindsExactResolvedActionAndNeverIssuesPermit
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		if excessiveHeaders.Load() {
+			w.Header().Set("X-Untrusted-Excessive-Metadata", strings.Repeat("X", 16*1024))
+		}
 		w.WriteHeader(int(status.Load()))
 		_, _ = w.Write([]byte(wire.Load().(string)))
 	}))
@@ -328,6 +349,19 @@ func TestACPProtectedWorkspaceClientBindsExactResolvedActionAndNeverIssuesPermit
 	if err != nil || observation.ContractSHA256 != receipt.ContractSHA256 ||
 		observation.ConfigDigest != receipt.ConfigDigest || observation.PolicyRevision != receipt.PolicyRevision {
 		t.Fatalf("fresh source-pinned ACP protected observation rejected: %+v %v", observation, err)
+	}
+
+	t.Run("oversized authenticated response headers", func(t *testing.T) {
+		before := calls.Load()
+		excessiveHeaders.Store(true)
+		defer excessiveHeaders.Store(false)
+		got, err := client.ObserveProtectedWorkspace(context.Background(), principal, run, resolved)
+		if !errors.Is(err, ErrAuthorityUnavailable) || got != (ProtectedWorkspaceObservation{}) || calls.Load() != before+1 {
+			t.Fatalf("oversized protected ACP metadata produced evidence: %+v %v calls=%d", got, err, calls.Load()-before)
+		}
+	})
+	if got, err := client.ObserveProtectedWorkspace(context.Background(), principal, run, resolved); err != nil || got != observation {
+		t.Fatalf("fresh protected ACP receipt did not recover after header rejection: %+v %v", got, err)
 	}
 	initialCalls := calls.Load()
 
